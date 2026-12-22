@@ -1,0 +1,340 @@
+#!/bin/sh
+# Package updates are independent from VPN subscription refreshes.
+set -eu
+BASE=${XRAY_UPDATE_ROOT:-}
+DIR="$BASE/etc/xray"
+SETTINGS="$DIR/software-update-settings.txt"
+STATE="$DIR/software-update-state.txt"
+LOG="$DIR/software-update.log"
+KEY=${XRAY_UPDATE_KEY:-$BASE/usr/share/xray-podkop-subscription-universal/update-key.pub}
+LOCK="$BASE/tmp/xray-software-update.lock"
+VPN_LOCK="$BASE/tmp/xray-subscription.lock"
+MANIFEST_BASE=https://raw.githubusercontent.com/aleksPoliu/openwrt-xray-subscription/main/updates
+CONTENT_BASE=https://api.github.com/repos/aleksPoliu/openwrt-xray-subscription/contents/updates
+WORK=''
+HAVE_VPN_LOCK=0
+
+log() { printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" | tee -a "$LOG"; }
+fail() { log "ERROR: $*" >&2; return 1; }
+value() { sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n 1; }
+field() { jsonfilter -i "$WORK/manifest.json" -e "@.$1"; }
+pm_detect() {
+    if command -v apk >/dev/null 2>&1; then PM=apk; EXT=apk
+    elif command -v opkg >/dev/null 2>&1; then PM=opkg; EXT=ipk
+    else fail 'Neither opkg nor apk is installed.'; return 1; fi
+    . "$BASE/etc/openwrt_release"
+    case "$DISTRIB_RELEASE" in 24.10.*|25.12.*) ;; *) fail "Unsupported OpenWrt: $DISTRIB_RELEASE (supported: 24.10 / 25.12)."; return 1 ;; esac
+    case "$DISTRIB_TARGET" in ''|*[!a-zA-Z0-9_/-]*) fail 'Invalid OpenWrt target.'; return 1 ;; esac
+}
+current_app() { cat "$DIR/software-version.txt" 2>/dev/null || echo legacy; }
+current_podkop() { "$BASE/usr/bin/podkop" show_version 2>/dev/null | head -n 1 | sed 's/^v//' || true; }
+load_settings() {
+    AUTO_APP=$(value "$SETTINGS" auto_app || true)
+    AUTO_PODKOP=$(value "$SETTINGS" auto_podkop || true)
+    INTERVAL=$(value "$SETTINGS" interval || true)
+    HOUR=$(value "$SETTINGS" hour || true)
+    AUTO_APP=${AUTO_APP:-0}; AUTO_PODKOP=${AUTO_PODKOP:-0}
+    INTERVAL=${INTERVAL:-1}; HOUR=${HOUR:-4}
+}
+configure() {
+    case "$1:$2:$3" in [01]:[01]:1|[01]:[01]:3|[01]:[01]:7) ;; *) fail 'Invalid update settings.'; return 1 ;; esac
+    case "$4" in ''|*[!0-9]*) fail 'Hour must be 0..23.'; return 1 ;; esac
+    [ "$4" -le 23 ] || { fail 'Hour must be 0..23.'; return 1; }
+    printf 'auto_app=%s\nauto_podkop=%s\ninterval=%s\nhour=%s\n' "$1" "$2" "$3" "$4" > "$SETTINGS.new"
+    mv "$SETTINGS.new" "$SETTINGS"
+    # A previous failed installation needs an explicit manual check/install.
+    cron_install
+}
+cron_install() {
+    load_settings
+    case "$HOUR" in ''|*[!0-9]*) HOUR=4 ;; esac
+    [ "$HOUR" -le 23 ] || HOUR=4
+    mkdir -p "$BASE/etc/crontabs"
+    touch "$BASE/etc/crontabs/root"
+    sed '/# xray-software-update$/d' "$BASE/etc/crontabs/root" > "$BASE/etc/crontabs/root.new"
+    if [ "$AUTO_APP" = 1 ] || [ "$AUTO_PODKOP" = 1 ]; then
+        printf '17 %s * * * /usr/libexec/xray-software-update scheduled >>/tmp/xray-software-update-cron.log 2>&1 # xray-software-update\n' "$HOUR" >> "$BASE/etc/crontabs/root.new"
+    fi
+    mv "$BASE/etc/crontabs/root.new" "$BASE/etc/crontabs/root"
+    [ -n "$BASE" ] || /etc/init.d/cron restart >/dev/null 2>&1 || true
+}
+fetch() {
+    # All downloads keep TLS verification enabled, and have bounded time/size.
+    curl -fsSL --connect-timeout 8 --max-time 60 --max-filesize 2097152 \
+        -H 'Accept: application/vnd.github.raw+json' "$1" -o "$2"
+}
+verify_manifest() {
+    openssl dgst -sha256 -verify "$KEY" -signature "$WORK/manifest.sig" "$WORK/manifest.json" >/dev/null 2>&1 ||
+        { fail 'Release signature verification failed. Nothing was installed.'; return 1; }
+    [ "$(field schema)" = 1 ] || { fail 'Unsupported release manifest.'; return 1; }
+    revision=$(field revision)
+    case "$revision" in ''|*[!0-9]*) fail 'Invalid release revision.'; return 1 ;; esac
+    highest=$(cat "$DIR/software-manifest-revision.txt" 2>/dev/null || echo 0)
+    case "$highest" in ''|*[!0-9]*) highest=0 ;; esac
+    [ "$revision" -ge "$highest" ] || { fail 'An older signed manifest was rejected.'; return 1; }
+    printf '%s\n' "$revision" > "$DIR/software-manifest-revision.txt"
+}
+get_manifest() {
+    for endpoint in "$MANIFEST_BASE" "$CONTENT_BASE"; do
+        if fetch "$endpoint/stable.json" "$WORK/manifest.json" &&
+           fetch "$endpoint/stable.sig" "$WORK/manifest.sig" && verify_manifest; then
+            log 'Signed release manifest verified.'
+            return 0
+        fi
+    done
+    fail 'Cannot download a valid release manifest. Check DNS, clock and GitHub access.'
+}
+write_state() {
+    result=$1
+    message=$2
+    {
+        printf 'result=%s\nmessage=%s\nchecked_at=%s\n' "$result" "$message" "$(date '+%Y-%m-%dT%H:%M:%S%z')"
+        printf 'current_app=%s\ncurrent_podkop=%s\n' "$(current_app)" "$(current_podkop)"
+        if [ -f "$WORK/manifest.json" ]; then
+            printf 'latest_app=%s\nlatest_podkop=%s\n' "$(field app.version)" "$(field podkop.version)"
+        fi
+    } > "$STATE.new"
+    mv "$STATE.new" "$STATE"
+}
+check() {
+    get_manifest || return 1
+    write_state checked 'Проверка обновлений завершена.'
+}
+validate_hash() {
+    expected=$2
+    case "$expected" in ''|*[!a-f0-9]*) return 1 ;; esac
+    [ "${#expected}" -eq 64 ] && [ "$(sha256sum "$1" | awk '{ print $1 }')" = "$expected" ]
+}
+download_package() {
+    prefix=$1
+    output=$2
+    filename=$(field "$prefix.name")
+    case "$filename" in ''|*[!a-zA-Z0-9._+~-]*) fail 'Invalid package filename.'; return 1 ;; esac
+    hash=$(field "$prefix.sha256")
+    for url in "$(field "$prefix.url")" "$(field "$prefix.api")" \
+        "https://mirror.podkop.net/urjw/b/$DISTRIB_RELEASE/$DISTRIB_TARGET/$filename"; do
+        [ -n "$url" ] || continue
+        case "$url" in https://*) ;; *) fail 'Non-HTTPS release URL rejected.'; return 1 ;; esac
+        if curl -fsSL --connect-timeout 8 --max-time 90 --max-filesize 2097152 \
+            -H 'Accept: application/octet-stream' "$url" -o "$output" && validate_hash "$output" "$hash"; then
+            log "Verified package: $filename"
+            return 0
+        fi
+    done
+    fail "Cannot download a verified $filename from GitHub or mirror."
+}
+acquire_vpn_lock() {
+    if ! mkdir "$VPN_LOCK" 2>/dev/null; then
+        owner=$(cat "$VPN_LOCK/pid" 2>/dev/null || true)
+        case "$owner" in ''|*[!0-9]*) return 75 ;; esac
+        if kill -0 "$owner" 2>/dev/null; then return 75; fi
+        rm -f "$VPN_LOCK/pid"
+        rmdir "$VPN_LOCK" 2>/dev/null && mkdir "$VPN_LOCK" || return 75
+    fi
+    HAVE_VPN_LOCK=1
+    printf '%s\n' "$$" > "$VPN_LOCK/pid"
+}
+snapshot() {
+    backups="$DIR/software-backups"
+    mkdir -p "$backups"
+    # Keep two previous recovery snapshots. They contain private router settings.
+    ls -1t "$backups"/*.tar.gz 2>/dev/null | tail -n +3 | while IFS= read -r old; do rm -f "$old"; done
+    free=$(df -Pk "$DIR" | awk 'END { print $4 }')
+    [ "$free" -ge 2048 ] || { fail 'Need at least 2 MiB free flash for backup and update.'; return 1; }
+    : > "$WORK/backup.list"
+    for p in etc/config/podkop etc/config/dhcp etc/crontabs/root \
+        etc/init.d/xray usr/libexec/xray-subscription usr/libexec/xray-subscription-init \
+        usr/libexec/xray-subscription-podkop usr/libexec/xray-software-update \
+        www/luci-static/resources/view/xray-xhttp/subscription.js \
+        usr/share/luci/menu.d/luci-app-xray-subscription.json \
+        usr/share/rpcd/acl.d/luci-app-xray-subscription.json; do
+        [ ! -f "$BASE/$p" ] || printf '%s\n' "$p" >> "$WORK/backup.list"
+    done
+    for p in "$DIR"/*; do
+        [ -f "$p" ] || continue
+        case "$p" in */xray-core.tar.gz|*.log|*.pid) continue ;; esac
+        printf '%s\n' "${p#${BASE}/}" >> "$WORK/backup.list"
+    done
+    BACKUP="$backups/$(date +%Y%m%d-%H%M%S)-$$.tar.gz"
+    tar -czf "$BACKUP" -C "${BASE:-/}" -T "$WORK/backup.list" || return 1
+    log "Recovery snapshot saved: $BACKUP"
+}
+restore_failure() {
+    log 'Installation failed. Restoring managed files and settings; automatic installs paused.'
+    tar -xzf "$BACKUP" -C "${BASE:-/}" || log 'WARNING: Recovery extraction failed.'
+    printf 'Automatic installation paused after a failure. Run a manual installation to retry.\n' > "$DIR/software-update-paused.txt"
+    "$BASE/etc/init.d/xray" restart >> "$LOG" 2>&1 || true
+    "$BASE/etc/init.d/dnsmasq" restart >> "$LOG" 2>&1 || true
+    "$BASE/etc/init.d/podkop" restart >> "$LOG" 2>&1 || true
+    fail 'Settings restored. Package database may need repair; see software-update.log.'
+}
+install_files() {
+    if [ "$PM" = apk ]; then
+        # Official Podkop APKs are unsigned; their bytes were authenticated above.
+        apk add --allow-untrusted "$@" >> "$LOG" 2>&1
+    else
+        opkg install "$@" >> "$LOG" 2>&1
+    fi
+}
+install_app_file() {
+    if [ "$PM" = apk ]; then
+        # Trust only the installed release key for our signed APK.
+        mkdir -p "$BASE/etc/apk/keys"
+        cp "$KEY" "$BASE/etc/apk/keys/xray-subscription-release.pub"
+        apk add "$1" >> "$LOG" 2>&1
+    else opkg install "$1" >> "$LOG" 2>&1; fi
+}
+port_ready() { netstat -lnt 2>/dev/null | grep -q '127.0.0.1:10810[[:space:]]'; }
+postcheck() {
+    /bin/sh -n "$BASE/usr/libexec/xray-subscription" || return 1
+    for attempt in 1 2 3 4 5; do
+        port_ready && return 0
+        sleep 1
+    done
+    return 1
+}
+app_package_installed() {
+    if [ "$PM" = apk ]; then
+        apk info -e xray-podkop-subscription-universal >/dev/null 2>&1
+    else
+        opkg status xray-podkop-subscription-universal 2>/dev/null | grep -q '^Status: install .* installed$'
+    fi
+}
+app_install() {
+    target=$(field app.version)
+    revision=$(field revision)
+    local_rev=$(cat "$DIR/software-revision.txt" 2>/dev/null || echo 0)
+    case "$local_rev" in ''|*[!0-9]*) local_rev=0 ;; esac
+    if [ "$(current_app)" = "$target" ] && app_package_installed && postcheck; then
+        rm -f "$DIR/software-update-paused.txt"
+        log 'Application is already current.'; return 0
+    fi
+    [ "$revision" -ge "$local_rev" ] || { fail 'Application downgrade was rejected.'; return 1; }
+    download_package "app.$PM" "$WORK/app.$EXT" || return 1
+    acquire_vpn_lock || { fail 'VPN check is busy; try again shortly.'; return 75; }
+    snapshot || return 1
+    log "Installing application $target..."
+    if install_app_file "$WORK/app.$EXT" && postcheck && [ "$(current_app)" = "$target" ] && app_package_installed; then
+        rm -f "$DIR/software-update-paused.txt"
+        log "Application updated to $target."
+    else restore_failure; return 1; fi
+}
+version_newer() {
+    awk -v latest="$1" -v current="$2" 'BEGIN {
+        sub(/^v/, "", latest); sub(/^v/, "", current);
+        n=split(latest,a,/[^0-9]+/); m=split(current,b,/[^0-9]+/);
+        for(i=1;i<=n || i<=m;i++) {if(a[i]+0>b[i]+0) exit 0; if(a[i]+0<b[i]+0) exit 1} exit 1
+    }'
+}
+podkop_install() {
+    installed=$(current_podkop)
+    target=$(field podkop.version)
+    if [ -n "$installed" ] && ! version_newer "$target" "$installed"; then
+        log 'Podkop is already current or newer than the approved version.'; return 0
+    fi
+    download_package "podkop.$PM.core" "$WORK/podkop.$EXT" || return 1
+    download_package "podkop.$PM.luci" "$WORK/luci.$EXT" || return 1
+    download_package "podkop.$PM.ru" "$WORK/ru.$EXT" || return 1
+    acquire_vpn_lock || { fail 'VPN check is busy; try again shortly.'; return 75; }
+    snapshot || return 1
+    log "Installing approved Podkop $target..."
+    if install_files "$WORK/podkop.$EXT" "$WORK/luci.$EXT" "$WORK/ru.$EXT" &&
+       [ "$(current_podkop)" = "$target" ]; then
+        # Updating Podkop must retain our local SOCKS outbound.
+        if [ -x "$BASE/usr/libexec/xray-subscription-podkop" ]; then
+            "$BASE/usr/libexec/xray-subscription-podkop" >> "$LOG" 2>&1 || { restore_failure; return 1; }
+            postcheck || { restore_failure; return 1; }
+        fi
+        rm -f "$DIR/software-update-paused.txt"
+        log "Podkop updated to $target."
+    else restore_failure; return 1; fi
+}
+release_vpn_lock() {
+    if [ "$HAVE_VPN_LOCK" = 1 ]; then
+        rm -f "$VPN_LOCK/pid"; rmdir "$VPN_LOCK" 2>/dev/null || true
+        HAVE_VPN_LOCK=0
+    fi
+}
+scheduled() {
+    load_settings
+    [ "$AUTO_APP" = 1 ] || [ "$AUTO_PODKOP" = 1 ] || return 0
+    [ ! -e "$DIR/software-update-paused.txt" ] || { log 'Automatic installs paused after previous failure.'; return 0; }
+    case "$INTERVAL" in 1|3|7) ;; *) fail 'Invalid schedule.'; return 1 ;; esac
+    now=$(date +%s)
+    last=$(cat "$DIR/software-update-last-success.txt" 2>/dev/null || echo 0)
+    case "$last" in ''|*[!0-9]*) last=0 ;; esac
+    [ "$now" -ge "$last" ] || return 0
+    # Cron runs daily: allow a small DST / scheduling margin.
+    [ $((now-last)) -ge $((INTERVAL*86400-3600)) ] || return 0
+    check || return 1
+    [ "$AUTO_APP" != 1 ] || app_install || return 1
+    release_vpn_lock
+    [ "$AUTO_PODKOP" != 1 ] || podkop_install || return 1
+    printf '%s\n' "$now" > "$DIR/software-update-last-success.txt"
+    write_state success 'Плановая проверка и установка обновлений завершена.'
+}
+cleanup() {
+    release_vpn_lock
+    [ -z "$WORK" ] || rm -rf "$WORK"
+    rm -f "$LOCK/pid"; rmdir "$LOCK" 2>/dev/null || true
+}
+run() {
+    umask 077
+    mkdir -p "$DIR" "$BASE/tmp"
+    if ! mkdir "$LOCK" 2>/dev/null; then
+        owner=$(cat "$LOCK/pid" 2>/dev/null || true)
+        case "$owner" in ''|*[!0-9]*) echo 'Update is starting; try again shortly.' >&2; return 75 ;; esac
+        if kill -0 "$owner" 2>/dev/null; then echo 'Update is already running.' >&2; return 75; fi
+        rm -f "$LOCK/pid"; rmdir "$LOCK" && mkdir "$LOCK" || return 75
+    fi
+    printf '%s\n' "$$" > "$LOCK/pid"
+    trap cleanup EXIT
+    trap 'exit 1' INT TERM HUP
+    WORK=$(mktemp -d "$BASE/tmp/xray-software.XXXXXX")
+    if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 131072 ]; then mv "$LOG" "$LOG.1"; fi
+    write_state running 'Идёт проверка или установка обновлений…'
+    pm_detect || return 1
+    if "$@"; then
+        [ "$(value "$STATE" result)" != running ] || write_state success 'Обновление завершено.'
+    else
+        code=$?
+        write_state error 'Обновление не выполнено. Откройте журнал обновлений.'
+        return "$code"
+    fi
+}
+start() {
+    case "$1" in check|install-app|install-podkop) ;; *) return 1 ;; esac
+    (trap '' HUP; exec /bin/sh "$0" "$1") >/dev/null 2>&1 </dev/null &
+    echo 'Задача запущена в фоне.'
+}
+perform_app() { check && app_install && write_state success 'Приложение обновлено или уже актуально.'; }
+perform_podkop() { check && podkop_install && write_state success 'Podkop обновлён или уже актуален.'; }
+bootstrap() {
+    check || return 1
+    if [ ! -x "$BASE/etc/init.d/podkop" ]; then
+        "$PM" update >> "$LOG" 2>&1 || { fail 'Could not refresh OpenWrt dependency indexes.'; return 1; }
+        podkop_install || return 1
+        release_vpn_lock
+    fi
+    app_install || return 1
+    write_state success 'Установка и проверка завершены.'
+}
+main() {
+    umask 077
+    mkdir -p "$DIR"
+    case "${1:-status}" in
+        check) run check ;;
+        install-app) run perform_app ;;
+        install-podkop) run perform_podkop ;;
+        scheduled) run scheduled ;;
+        bootstrap) run bootstrap ;;
+        start) start "${2:-}" ;;
+        configure) shift; [ "$#" -eq 4 ] || exit 1; configure "$@" ;;
+        cron) cron_install ;;
+        status) cat "$STATE" 2>/dev/null || true
+            printf 'current_app=%s\ncurrent_podkop=%s\n' "$(current_app)" "$(current_podkop)"
+            if [ -f "$LOCK/pid" ] && kill -0 "$(cat "$LOCK/pid")" 2>/dev/null; then echo running=1; else echo running=0; fi ;;
+        *) echo 'Usage: xray-software-update check|install-app|install-podkop|scheduled|start TASK|configure APP PODKOP DAYS HOUR|cron|status' >&2; return 1 ;;
+    esac
+}
+if [ "${XRAY_UPDATE_LIBRARY:-0}" != 1 ]; then main "$@"; fi

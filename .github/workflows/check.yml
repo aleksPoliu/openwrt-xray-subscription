@@ -1,0 +1,22 @@
+name: Checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: sudo apt-get update && sudo apt-get install -y libarchive-tools net-tools
+      - name: Syntax and regression checks
+        run: |
+          set -e
+          sh -n install.sh
+          sh -n source/setup
+          sh -n source/payload/xray-software-update
+          node --check source/payload/subscription.js
+          for test in tests/*.sh; do sh "$test"; done
+          git diff --check

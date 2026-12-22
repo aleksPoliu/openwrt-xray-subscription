@@ -15,6 +15,7 @@ var FAIL_OPEN_FILE = '/etc/xray/subscription-fail-open.txt';
 var DIRECT_FILE = '/etc/xray/subscription-direct-state.txt';
 var RUN_FILE = '/etc/xray/subscription-run.pid';
 var COMMAND = '/usr/libexec/xray-subscription';
+var SOFTWARE_COMMAND = '/usr/libexec/xray-software-update';
 
 function lines(text) {
   return (text || '').split(/\r?\n/).map(function(line) {
@@ -120,11 +121,93 @@ return view.extend({
       fs.read(PINGS_FILE).catch(function() { return ''; }),
       fs.read(HEALTH_FILE).catch(function() { return ''; }),
       fs.read(FAIL_OPEN_FILE).catch(function() { return 'on'; }),
-      fs.read(DIRECT_FILE).catch(function() { return ''; })
+      fs.read(DIRECT_FILE).catch(function() { return ''; }),
+      fs.read('/etc/xray/software-update-settings.txt').catch(function() { return ''; }),
+      fs.read('/etc/xray/software-update-state.txt').catch(function() { return ''; })
     ]);
   },
 
   render: function(data) {
+    var updateSettings = stateFrom(data[11]);
+    var softwareSummary = E('div', { class: 'xray-help', 'aria-live': 'polite' });
+    var softwareVersions = E('div', { class: 'xray-software-versions' });
+    var appAuto = E('input', { type: 'checkbox', id: 'xray-auto-app' });
+    var podkopAuto = E('input', { type: 'checkbox', id: 'xray-auto-podkop' });
+    appAuto.checked = updateSettings.auto_app === '1';
+    podkopAuto.checked = updateSettings.auto_podkop === '1';
+    var softwareInterval = E('select', { id: 'xray-software-interval' }, [
+      E('option', { value: '1' }, [ 'Раз в день' ]),
+      E('option', { value: '3' }, [ 'Раз в 3 дня' ]),
+      E('option', { value: '7' }, [ 'Раз в неделю' ])
+    ]);
+    softwareInterval.value = updateSettings.interval || '1';
+    var softwareHour = E('select', { id: 'xray-software-hour' }, Array.from({ length: 24 }, function(_, hour) {
+      return E('option', { value: String(hour) }, [ String(hour).padStart(2, '0') + ':17' ]);
+    }));
+    softwareHour.value = updateSettings.hour || '4';
+    var softwareButtons = [];
+    function softwareCommand(args) {
+      return fs.exec(SOFTWARE_COMMAND, args).then(function(result) {
+        if (result.code !== 0)
+          throw new Error((result.stderr || result.stdout || 'Не удалось запустить обновление').trim());
+        return result.stdout || '';
+      });
+    }
+    function renderSoftware(text) {
+      var state = stateFrom(text);
+      softwareVersions.replaceChildren(
+        E('div', {}, [ E('span', { class: 'xray-status-label' }, [ 'Xray Subscription' ]),
+          E('strong', {}, [ state.current_app || 'Старая установка' ]),
+          E('span', { class: 'xray-help' }, [ state.latest_app ? ' · Доступна: ' + state.latest_app : '' ]) ]),
+        E('div', {}, [ E('span', { class: 'xray-status-label' }, [ 'Podkop' ]),
+          E('strong', {}, [ state.current_podkop || 'Не установлен' ]),
+          E('span', { class: 'xray-help' }, [ state.latest_podkop ? ' · Проверенная версия: ' + state.latest_podkop : '' ]) ])
+      );
+      var busy = state.running === '1';
+      softwareSummary.textContent = (busy ? 'Выполняется задача…' : state.result === 'running' ?
+        'Предыдущая задача была прервана. Откройте журнал.' : state.message || 'Обновления ещё не проверялись.') +
+        (state.checked_at ? ' Проверено: ' + formatTime(state.checked_at) : '');
+      softwareButtons.forEach(function(button) { button.disabled = busy; });
+      if (busy)
+        setTimeout(refreshSoftware, 2000);
+    }
+    function refreshSoftware() {
+      if (!softwareSummary.isConnected)
+        return Promise.resolve();
+      return softwareCommand([ 'status' ]).then(renderSoftware).catch(function(error) {
+        softwareSummary.textContent = error.message;
+      });
+    }
+    function startSoftware(task) {
+      softwareButtons.forEach(function(button) { button.disabled = true; });
+      softwareSummary.textContent = 'Задача запускается…';
+      return softwareCommand([ 'start', task ]).then(function() {
+        setTimeout(refreshSoftware, 700);
+      }).catch(function(error) {
+        softwareButtons.forEach(function(button) { button.disabled = false; });
+        softwareSummary.textContent = error.message;
+      });
+    }
+    function saveSoftware() {
+      return softwareCommand([ 'configure', appAuto.checked ? '1' : '0', podkopAuto.checked ? '1' : '0',
+        softwareInterval.value, softwareHour.value ]).then(function() {
+        softwareSummary.textContent = 'Расписание сохранено. Время указано по часам роутера.';
+      }).catch(function(error) { softwareSummary.textContent = error.message; });
+    }
+    function showSoftwareLog() {
+      return fs.read('/etc/xray/software-update.log').catch(function() { return 'Журнал пока пуст.'; }).then(function(text) {
+        ui.showModal('Журнал обновлений', [ E('pre', { style: 'max-height:55vh; overflow:auto; white-space:pre-wrap;' }, [ text ]),
+          E('button', { class: 'btn', click: ui.hideModal }, [ 'Закрыть' ]) ]);
+      });
+    }
+    function softwareButton(label, action, style) {
+      var button = E('button', { class: 'btn cbi-button ' + (style || 'cbi-button-action'),
+        click: ui.createHandlerFn(this, action) }, [ label ]);
+      softwareButtons.push(button);
+      return button;
+    }
+    renderSoftware(data[12]);
+    setTimeout(refreshSoftware, 500);
     var urlInput = E('input', {
       type: 'url',
       id: 'xray-subscription-url',
@@ -417,6 +500,11 @@ return view.extend({
         '.xray-fallback-index { width: 18px; color: #64748b; } .xray-fallback-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
         '.xray-fallback-empty { padding: 10px 12px; color: #64748b; }',
         '.xray-help { margin: 10px 0 14px; color: #64748b; font-size: 13px; line-height: 1.45; }',
+        '.xray-software { margin-top: 24px; padding-top: 20px; border-top: 1px solid #d6e0eb; }',
+        '.xray-software-versions { display: flex; flex-wrap: wrap; gap: 20px 50px; margin: 16px 0; }',
+        '.xray-software-controls { display: flex; flex-wrap: wrap; gap: 16px 24px; align-items: end; margin: 16px 0; }',
+        '.xray-software-switch { display: flex; gap: 9px; align-items: center; min-height: 40px; margin: 0; color: #334155; font-weight: 600; }',
+        '.xray-software-switch input { margin: 0; }',
         '@media (max-width: 900px) { .xray-settings { grid-template-columns: 1fr 1fr; } .xray-actions { grid-column: 1 / -1; } .xray-layout { grid-template-columns: 1fr; } .xray-status-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }',
         '@media (max-width: 600px) { .xray-subscription h2 { font-size: 26px; } .xray-subtitle { font-size: 16px; } .xray-settings { grid-template-columns: 1fr; padding: 14px; } .xray-actions { grid-column: auto; } .xray-status-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .xray-status-item { padding: 11px 13px; border-bottom: 1px solid #d7e5f4; } .xray-status-item strong { font-size: 14px; } .xray-subscription .table th, .xray-subscription .table td { padding: 10px 6px; font-size: 13px; } .xray-latency { width: 82px; } .xray-role { width: 76px; } .xray-number { width: 28px; } }'
       ].join('\n')),
@@ -471,6 +559,25 @@ return view.extend({
             E('button', { class: 'btn cbi-button cbi-button-save', click: ui.createHandlerFn(this, saveFallback) }, [ 'Сохранить резервы' ])
           ])
         ])
+      ]),
+      E('section', { class: 'xray-software' }, [
+        E('h3', {}, [ 'Обновления программы' ]),
+        E('p', { class: 'xray-help' }, [ 'Обновляются наша страница и логика, а также Podkop по отдельному разрешению. Версия OpenWrt и ядро Xray остаются прежними. Перед установкой сохраняется резервная копия настроек. При обновлении Podkop возможен короткий перерыв связи.' ]),
+        softwareVersions,
+        E('div', { class: 'xray-software-controls' }, [
+          E('label', { class: 'xray-software-switch', for: 'xray-auto-app' }, [ appAuto, 'Автообновление нашей программы' ]),
+          E('label', { class: 'xray-software-switch', for: 'xray-auto-podkop' }, [ podkopAuto, 'Автообновление Podkop' ]),
+          E('div', { class: 'xray-field' }, [ E('label', { for: 'xray-software-interval' }, [ 'Периодичность' ]), softwareInterval ]),
+          E('div', { class: 'xray-field' }, [ E('label', { for: 'xray-software-hour' }, [ 'Время роутера' ]), softwareHour ])
+        ]),
+        E('div', { class: 'xray-actions' }, [
+          softwareButton('Сохранить расписание', saveSoftware, 'cbi-button-save'),
+          softwareButton('Проверить обновления', function() { return startSoftware('check'); }),
+          softwareButton('Обновить приложение', function() { return startSoftware('install-app'); }, 'cbi-button-apply'),
+          softwareButton('Обновить Podkop', function() { return startSoftware('install-podkop'); }),
+          softwareButton('Журнал', showSoftwareLog)
+        ]),
+        softwareSummary
       ])
     ]);
   },

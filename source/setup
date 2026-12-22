@@ -127,7 +127,8 @@ backup_files() {
     BACKUP="$XRAY_DIR/setup-backups/$(date +%Y%m%d-%H%M%S)-$$"
     mkdir -p "$BACKUP"
     for path in /usr/libexec/xray-subscription /usr/libexec/xray-subscription-init \
-        /usr/libexec/xray-subscription-podkop /www/luci-static/resources/view/xray-xhttp/subscription.js \
+        /usr/libexec/xray-subscription-podkop /usr/libexec/xray-software-update \
+        /www/luci-static/resources/view/xray-xhttp/subscription.js \
         /usr/share/luci/menu.d/luci-app-xray-subscription.json /usr/share/rpcd/acl.d/luci-app-xray-subscription.json \
         /etc/config/podkop /etc/config/dhcp; do
         [ -f "$ROOTFS$path" ] || continue
@@ -148,6 +149,7 @@ configure_services() {
         [ -f "$XRAY_DIR/subscription-schedule.txt" ] || printf '6h\n' > "$XRAY_DIR/subscription-schedule.txt"
     fi
     "$ROOTFS/usr/libexec/xray-subscription" cron
+    "$ROOTFS/usr/libexec/xray-software-update" cron
 
     section=$(uci show podkop | sed -n 's/^podkop\.\([^=]*\)=section$/\1/p' | head -n 1)
     [ -n "$section" ] || fail 'Podkop has no configured connection section.'
@@ -170,7 +172,7 @@ configure_services() {
 main() {
     umask 077
     [ -x "$ROOTFS/etc/init.d/podkop" ] || fail 'Install and configure Podkop first.'
-    for tool in curl sha256sum unzip tar gzip jsonfilter netstat uci; do
+    for tool in curl sha256sum unzip tar gzip jsonfilter netstat uci openssl; do
         command -v "$tool" >/dev/null 2>&1 || fail "Missing dependency: $tool."
     done
     mkdir "$LOCK" 2>/dev/null || fail 'Another setup is running. If it was interrupted, remove /tmp/xray-subscription-setup.lock.'
@@ -190,13 +192,25 @@ main() {
             copy_file "$WORK/LICENSE.Xray" /usr/share/licenses/xray-podkop-subscription/LICENSE.Xray 644
         fi
     fi
-    for name in xray-subscription xray-subscription-init xray-subscription-podkop; do
+    for name in xray-subscription xray-subscription-init xray-subscription-podkop xray-software-update; do
         copy_file "$PAYLOAD/$name" "/usr/libexec/$name" 755
     done
+    copy_file "$PAYLOAD/software-version.txt" /etc/xray/software-version.txt 600
+    copy_file "$PAYLOAD/software-revision.txt" /etc/xray/software-revision.txt 600
+    # Updates are opt-in. Preserve existing choices on all subsequent installs.
+    if [ ! -f "$XRAY_DIR/software-update-settings.txt" ]; then
+        printf 'auto_app=0\nauto_podkop=0\ninterval=1\nhour=4\n' > "$XRAY_DIR/software-update-settings.txt"
+    fi
     copy_file "$PAYLOAD/subscription.js" /www/luci-static/resources/view/xray-xhttp/subscription.js 644
     copy_file "$PAYLOAD/menu.json" /usr/share/luci/menu.d/luci-app-xray-subscription.json 644
     copy_file "$PAYLOAD/acl.json" /usr/share/rpcd/acl.d/luci-app-xray-subscription.json 644
     configure_services
+    ls -1dt "$XRAY_DIR/setup-backups/"* 2>/dev/null | tail -n +4 | while IFS= read -r old; do
+        [ ! -d "$old" ] || rm -rf "$old"
+    done
+    if [ -z "$ROOTFS" ]; then
+        (trap '' HUP; sleep 3; /etc/init.d/rpcd reload) >/dev/null 2>&1 </dev/null &
+    fi
     echo 'Xray Subscription installed/updated. Open LuCI > Services > Xray Subscription.'
 }
 

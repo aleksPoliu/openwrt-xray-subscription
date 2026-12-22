@@ -44,6 +44,21 @@
         ],
         "/etc/xray/subscription-direct-state.txt": [
           "read"
+        ],
+        "/usr/libexec/xray-software-update": [
+          "exec"
+        ],
+        "/etc/xray/software-update-settings.txt": [
+          "read"
+        ],
+        "/etc/xray/software-update-state.txt": [
+          "read"
+        ],
+        "/etc/xray/software-update.log": [
+          "read"
+        ],
+        "/etc/xray/software-version.txt": [
+          "read"
         ]
       }
     },
@@ -87,6 +102,9 @@
         ],
         "/etc/xray/subscription-fail-open.txt": [
           "write"
+        ],
+        "/usr/libexec/xray-software-update": [
+          "exec"
         ]
       }
     }
