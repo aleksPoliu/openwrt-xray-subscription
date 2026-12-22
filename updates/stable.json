@@ -1,0 +1,82 @@
+{
+  "schema": 1,
+  "revision": 14,
+  "channel": "stable",
+  "branches": [
+    "24.10",
+    "25.12"
+  ],
+  "app": {
+    "version": "1.0.0-r14",
+    "opkg": {
+      "name": "xray-podkop-subscription-universal-1.0.0-r14.ipk",
+      "url": "https://github.com/aleksPoliu/openwrt-xray-subscription/releases/download/v1.0.0-r14/xray-podkop-subscription-universal-1.0.0-r14.ipk",
+      "api": "https://api.github.com/repos/aleksPoliu/openwrt-xray-subscription/releases/assets/921335568",
+      "sha256": "5b24bfa59bd5e87fc9d3a730511f367c5ec1558a71976c1b497545feec5fe610",
+      "size": 29420
+    },
+    "apk": {
+      "name": "xray-podkop-subscription-universal-1.0.0-r14.apk",
+      "url": "https://github.com/aleksPoliu/openwrt-xray-subscription/releases/download/v1.0.0-r14/xray-podkop-subscription-universal-1.0.0-r14.apk",
+      "api": "https://api.github.com/repos/aleksPoliu/openwrt-xray-subscription/releases/assets/921335567",
+      "sha256": "4db639d5d64af707540fcef6d4065a1df0c3d4b01ab27eec3631d2093f6aafe7",
+      "size": 29634
+    }
+  },
+  "bootstrap": {
+    "name": "xray-software-update.sh",
+    "url": "https://github.com/aleksPoliu/openwrt-xray-subscription/releases/download/v1.0.0-r14/xray-software-update.sh",
+    "api": "https://api.github.com/repos/aleksPoliu/openwrt-xray-subscription/releases/assets/921335573",
+    "sha256": "a910b68af7ea109f69772eb62c671d63b44eed1cc8634c795aef69fa691c2dcf",
+    "size": 16011
+  },
+  "podkop": {
+    "version": "0.7.24",
+    "opkg": {
+      "core": {
+        "name": "podkop-v0.7.24-r1-all.ipk",
+        "url": "https://github.com/itdoginfo/podkop/releases/download/0.7.24/podkop-v0.7.24-r1-all.ipk",
+        "api": "https://api.github.com/repos/itdoginfo/podkop/releases/assets/630085059",
+        "sha256": "34e8413ccdc3bc843ed6ee943dbe0a646908494a123b4ee342229ab1c79131b2",
+        "size": 37123
+      },
+      "luci": {
+        "name": "luci-app-podkop-v0.7.24-r1-all.ipk",
+        "url": "https://github.com/itdoginfo/podkop/releases/download/0.7.24/luci-app-podkop-v0.7.24-r1-all.ipk",
+        "api": "https://api.github.com/repos/itdoginfo/podkop/releases/assets/630085062",
+        "sha256": "25adc2a91169872748ead4b70a27a4cd57de9601d291d97b263071595cbfcc3c",
+        "size": 35026
+      },
+      "ru": {
+        "name": "luci-i18n-podkop-ru-0.7.24.ipk",
+        "url": "https://github.com/itdoginfo/podkop/releases/download/0.7.24/luci-i18n-podkop-ru-0.7.24.ipk",
+        "api": "https://api.github.com/repos/itdoginfo/podkop/releases/assets/630085060",
+        "sha256": "a2b0bfba9ede5cf8c939d38f0f2d36068918ae6582982c8e91dd675b461f42f2",
+        "size": 8576
+      }
+    },
+    "apk": {
+      "core": {
+        "name": "podkop-0.7.24-r1.apk",
+        "url": "https://github.com/itdoginfo/podkop/releases/download/0.7.24/podkop-0.7.24-r1.apk",
+        "api": "https://api.github.com/repos/itdoginfo/podkop/releases/assets/630085057",
+        "sha256": "a444a784a7dc22b2ba17336b773f75b27861daf3fb358fea21b31935a975318e",
+        "size": 36987
+      },
+      "luci": {
+        "name": "luci-app-podkop-0.7.24-r1.apk",
+        "url": "https://github.com/itdoginfo/podkop/releases/download/0.7.24/luci-app-podkop-0.7.24-r1.apk",
+        "api": "https://api.github.com/repos/itdoginfo/podkop/releases/assets/630085064",
+        "sha256": "96d662b2f19e514e3486e9cddf545af1ce104d518884e3c61e8f4030c6f52746",
+        "size": 34923
+      },
+      "ru": {
+        "name": "luci-i18n-podkop-ru-0.7.24.apk",
+        "url": "https://github.com/itdoginfo/podkop/releases/download/0.7.24/luci-i18n-podkop-ru-0.7.24.apk",
+        "api": "https://api.github.com/repos/itdoginfo/podkop/releases/assets/630085058",
+        "sha256": "898b89b7abee2348c950b210b8fc347a268ccba3b06664c68eb4df4e3da1740b",
+        "size": 8300
+      }
+    }
+  }
+}
