@@ -1,0 +1,3 @@
+#!/bin/sh
+# Keep the configured services and subscription when removing this installer.
+exit 0

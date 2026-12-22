@@ -1,0 +1,205 @@
+#!/bin/sh
+set -eu
+
+ROOTFS=${XRAY_SETUP_ROOT:-}
+PAYLOAD="$ROOTFS/usr/share/xray-podkop-subscription-universal"
+XRAY_DIR="$ROOTFS/etc/xray"
+WORK=''
+LOCK="$ROOTFS/tmp/xray-subscription-setup.lock"
+
+fail() {
+    echo "ERROR: $*" >&2
+    exit 1
+}
+
+select_asset() {
+    case "$1" in
+        mips64el*|mips64le*) echo Xray-linux-mips64le.zip; return ;;
+        mips64*) echo Xray-linux-mips64.zip; return ;;
+        mipsel*|mipsle*) echo Xray-linux-mips32le.zip; return ;;
+        mips_*) echo Xray-linux-mips32.zip; return ;;
+    esac
+    case "$2" in
+        aarch64|arm64) echo Xray-linux-arm64-v8a.zip ;;
+        armv7*|armv8l) echo Xray-linux-arm32-v7a.zip ;;
+        armv6*) echo Xray-linux-arm32-v6.zip ;;
+        armv5*) echo Xray-linux-arm32-v5.zip ;;
+        x86_64|amd64) echo Xray-linux-64.zip ;;
+        i386|i486|i586|i686) echo Xray-linux-32.zip ;;
+        mips64el|mips64le) echo Xray-linux-mips64le.zip ;;
+        mips64) echo Xray-linux-mips64.zip ;;
+        mipsel|mipsle) echo Xray-linux-mips32le.zip ;;
+        mips) echo Xray-linux-mips32.zip ;;
+        riscv64) echo Xray-linux-riscv64.zip ;;
+        loongarch64|loong64) echo Xray-linux-loong64.zip ;;
+        ppc64le) echo Xray-linux-ppc64le.zip ;;
+        ppc64) echo Xray-linux-ppc64.zip ;;
+        s390x) echo Xray-linux-s390x.zip ;;
+        *) return 1 ;;
+    esac
+}
+
+package_arch() {
+    if command -v apk >/dev/null 2>&1; then
+        apk --print-arch
+    elif command -v opkg >/dev/null 2>&1; then
+        opkg print-architecture | awk '$1 == "arch" && $2 != "all" && $2 != "noarch" && $3 > priority { name=$2; priority=$3 } END { print name }'
+    fi
+}
+
+port_ready() {
+    netstat -lnt 2>/dev/null | grep -q '127.0.0.1:10810[[:space:]]'
+}
+
+check_existing() {
+    if [ -e "$ROOTFS/usr/bin/xray" ] || [ -e "$ROOTFS/etc/init.d/xray" ]; then
+        [ -x "$ROOTFS/usr/bin/xray" ] && [ -x "$ROOTFS/etc/init.d/xray" ] ||
+            fail 'Incomplete Xray installation. Restore its binary and service first.'
+        [ -x "$ROOTFS/usr/libexec/xray-subscription" ] && [ -s "$XRAY_DIR/config.json" ] ||
+            fail 'An unrelated Xray installation exists. It was not overwritten. Configure or migrate it before installing this manager.'
+        "$ROOTFS/usr/bin/xray" version >/dev/null 2>&1 || fail 'Existing Xray does not start. Restore it before updating the subscription manager.'
+        INSTALL_CORE=0
+    else
+        INSTALL_CORE=1
+    fi
+}
+
+download_core() {
+    arch=$(package_arch)
+    machine=$(uname -m)
+    asset=$(select_asset "$arch" "$machine") || fail "Unsupported CPU: $arch / $machine. No files were replaced."
+    record=$(awk -F '\t' -v name="$asset" '$1 == name { print; exit }' "$PAYLOAD/xray-assets.tsv")
+    [ -n "$record" ] || fail "No verified Xray release for $asset."
+    asset_id=$(printf '%s\n' "$record" | cut -f2)
+    expected_hash=$(printf '%s\n' "$record" | cut -f3)
+    asset_bytes=$(printf '%s\n' "$record" | cut -f4)
+    echo "CPU: $arch / $machine. Xray archive: $asset"
+
+    archive="$WORK/core.zip"
+    cached="$ROOTFS/tmp/xray-install-assets/$asset"
+    if [ -s "$cached" ]; then
+        cp "$cached" "$archive"
+    else
+        required_kb=$((asset_bytes / 1024 + 65536))
+        tmp_free=$(df -Pk "$ROOTFS/tmp" | awk 'END { print $4 }')
+        mem_free=$(awk '/^MemAvailable:/ { print $2 }' "$ROOTFS/proc/meminfo")
+        [ "${tmp_free:-0}" -ge "$required_kb" ] && [ "${mem_free:-0}" -ge "$required_kb" ] ||
+            fail "Not enough free RAM for installation; need about $required_kb KiB. Stop unused services or use a router with more RAM."
+        echo 'Downloading the pinned Xray release into RAM...'
+        if ! curl -fL --connect-timeout 10 --max-time 180 --retry 2 \
+            -H 'Accept: application/octet-stream' \
+            "https://api.github.com/repos/XTLS/Xray-core/releases/assets/$asset_id" -o "$archive"; then
+            curl -fL --connect-timeout 10 --max-time 180 --retry 2 \
+                "https://github.com/XTLS/Xray-core/releases/download/v26.3.27/$asset" -o "$archive" ||
+                fail "Xray download failed. Check DNS and GitHub access. You can also copy the official $asset into /tmp/xray-install-assets/ and run /usr/libexec/xray-subscription-setup again."
+        fi
+    fi
+    actual_hash=$(sha256sum "$archive" | awk '{ print $1 }')
+    [ "$actual_hash" = "$expected_hash" ] || fail 'Downloaded Xray checksum mismatch. No Xray files were installed.'
+
+    member=xray
+    case "$asset" in Xray-linux-mips32.zip|Xray-linux-mips32le.zip) member=xray_softfloat ;; esac
+    unzip -p "$archive" "$member" > "$WORK/xray" || fail 'Could not extract Xray from the verified ZIP.'
+    unzip -p "$archive" LICENSE > "$WORK/LICENSE.Xray" 2>/dev/null || true
+    rm -f "$archive"
+    chmod 755 "$WORK/xray"
+    "$WORK/xray" version || fail 'The selected Xray binary cannot run on this CPU/kernel.'
+    tar -czf "$WORK/xray-core.tar.gz" -C "$WORK" xray || fail 'Could not compress Xray.'
+    core_bytes=$(wc -c < "$WORK/xray-core.tar.gz")
+    flash_path="${ROOTFS:-/}"
+    [ ! -d "$ROOTFS/overlay" ] || flash_path="$ROOTFS/overlay"
+    flash_free=$(df -Pk "$flash_path" | awk 'END { print $4 }')
+    required_flash=$((core_bytes / 1024 + 2048))
+    [ "$flash_free" -ge "$required_flash" ] || fail "Not enough flash: need $required_flash KiB free for compressed Xray."
+}
+
+copy_file() {
+    src=$1
+    target="$ROOTFS$2"
+    mode=$3
+    mkdir -p "$(dirname "$target")"
+    cp "$src" "$target.new.$$"
+    chmod "$mode" "$target.new.$$"
+    mv "$target.new.$$" "$target"
+}
+
+backup_files() {
+    BACKUP="$XRAY_DIR/setup-backups/$(date +%Y%m%d-%H%M%S)-$$"
+    mkdir -p "$BACKUP"
+    for path in /usr/libexec/xray-subscription /usr/libexec/xray-subscription-init \
+        /usr/libexec/xray-subscription-podkop /www/luci-static/resources/view/xray-xhttp/subscription.js \
+        /usr/share/luci/menu.d/luci-app-xray-subscription.json /usr/share/rpcd/acl.d/luci-app-xray-subscription.json \
+        /etc/config/podkop /etc/config/dhcp; do
+        [ -f "$ROOTFS$path" ] || continue
+        mkdir -p "$BACKUP$(dirname "$path")"
+        cp -p "$ROOTFS$path" "$BACKUP$path"
+    done
+    echo "Previous files saved in $BACKUP"
+}
+
+configure_services() {
+    if [ ! -s "$XRAY_DIR/config.json" ]; then
+        "$ROOTFS/usr/libexec/xray-subscription-init"
+    else
+        "$ROOTFS/etc/init.d/xray" enable
+        if ! port_ready; then
+            "$ROOTFS/etc/init.d/xray" restart
+        fi
+        [ -f "$XRAY_DIR/subscription-schedule.txt" ] || printf '6h\n' > "$XRAY_DIR/subscription-schedule.txt"
+    fi
+    "$ROOTFS/usr/libexec/xray-subscription" cron
+
+    section=$(uci show podkop | sed -n 's/^podkop\.\([^=]*\)=section$/\1/p' | head -n 1)
+    [ -n "$section" ] || fail 'Podkop has no configured connection section.'
+    kind=$(uci -q get "podkop.$section.proxy_config_type" || true)
+    outbound=$(uci -q get "podkop.$section.outbound_json" || true)
+    server=$(printf '%s' "$outbound" | jsonfilter -e '@.server' 2>/dev/null || true)
+    port=$(printf '%s' "$outbound" | jsonfilter -e '@.server_port' 2>/dev/null || true)
+    protocol=$(printf '%s' "$outbound" | jsonfilter -e '@.type' 2>/dev/null || true)
+    connection=$(uci -q get "podkop.$section.connection_type" || true)
+    if [ "$connection" = proxy ] && [ "$kind" = outbound ] && [ "$server" = 127.0.0.1 ] &&
+       [ "$port" = 10810 ] && [ "$protocol" = socks ]; then
+        echo 'Podkop already uses local Xray SOCKS.'
+    else
+        "$ROOTFS/usr/libexec/xray-subscription-podkop"
+    fi
+    rm -f "$ROOTFS/tmp/luci-indexcache"
+    rm -rf "$ROOTFS/tmp/luci-modulecache"
+}
+
+main() {
+    umask 077
+    [ -x "$ROOTFS/etc/init.d/podkop" ] || fail 'Install and configure Podkop first.'
+    for tool in curl sha256sum unzip tar gzip jsonfilter netstat uci; do
+        command -v "$tool" >/dev/null 2>&1 || fail "Missing dependency: $tool."
+    done
+    mkdir "$LOCK" 2>/dev/null || fail 'Another setup is running. If it was interrupted, remove /tmp/xray-subscription-setup.lock.'
+    WORK=$(mktemp -d "$ROOTFS/tmp/xray-setup.XXXXXX") || { rmdir "$LOCK"; exit 1; }
+    trap 'rm -rf "$WORK"; rmdir "$LOCK" 2>/dev/null || true' EXIT
+    trap 'exit 1' HUP INT TERM
+    check_existing
+    [ "$INSTALL_CORE" -eq 0 ] || download_core
+    mkdir -p "$XRAY_DIR"
+    chmod 700 "$XRAY_DIR"
+    backup_files
+    if [ "$INSTALL_CORE" -eq 1 ]; then
+        copy_file "$WORK/xray-core.tar.gz" /etc/xray/xray-core.tar.gz 600
+        copy_file "$PAYLOAD/xray-wrapper" /usr/bin/xray 755
+        copy_file "$PAYLOAD/xray.init" /etc/init.d/xray 755
+        if [ -s "$WORK/LICENSE.Xray" ]; then
+            copy_file "$WORK/LICENSE.Xray" /usr/share/licenses/xray-podkop-subscription/LICENSE.Xray 644
+        fi
+    fi
+    for name in xray-subscription xray-subscription-init xray-subscription-podkop; do
+        copy_file "$PAYLOAD/$name" "/usr/libexec/$name" 755
+    done
+    copy_file "$PAYLOAD/subscription.js" /www/luci-static/resources/view/xray-xhttp/subscription.js 644
+    copy_file "$PAYLOAD/menu.json" /usr/share/luci/menu.d/luci-app-xray-subscription.json 644
+    copy_file "$PAYLOAD/acl.json" /usr/share/rpcd/acl.d/luci-app-xray-subscription.json 644
+    configure_services
+    echo 'Xray Subscription installed/updated. Open LuCI > Services > Xray Subscription.'
+}
+
+if [ "${XRAY_SETUP_LIBRARY:-0}" != 1 ]; then
+    main "$@"
+fi

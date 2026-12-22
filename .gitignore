@@ -1,0 +1,8 @@
+.DS_Store
+*.apk
+*.ipk
+verification/
+.keys/
+*.key
+*.pem
+*.sock

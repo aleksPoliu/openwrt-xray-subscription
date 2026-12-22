@@ -1,0 +1,94 @@
+{
+  "luci-app-xray-subscription": {
+    "description": "Grant access to Xray subscription manager",
+    "read": {
+      "ubus": {
+        "file": [
+          "read",
+          "exec"
+        ]
+      },
+      "file": {
+        "/etc/xray/subscription-url.txt": [
+          "read"
+        ],
+        "/etc/xray/subscription-links.txt": [
+          "read"
+        ],
+        "/etc/xray/subscription-state.txt": [
+          "read"
+        ],
+        "/etc/xray/subscription-schedule.txt": [
+          "read"
+        ],
+        "/etc/xray/subscription-fallback.txt": [
+          "read"
+        ],
+        "/etc/xray/subscription-selection-state.txt": [
+          "read"
+        ],
+        "/etc/xray/subscription-run.pid": [
+          "read"
+        ],
+        "/etc/xray/subscription-pings.tsv": [
+          "read"
+        ],
+        "/etc/xray/subscription-health-state.txt": [
+          "read"
+        ],
+        "/usr/libexec/xray-subscription": [
+          "exec"
+        ],
+        "/etc/xray/subscription-fail-open.txt": [
+          "read"
+        ],
+        "/etc/xray/subscription-direct-state.txt": [
+          "read"
+        ]
+      }
+    },
+    "write": {
+      "ubus": {
+        "file": [
+          "write",
+          "exec"
+        ]
+      },
+      "file": {
+        "/etc/xray/subscription-url.txt": [
+          "write"
+        ],
+        "/etc/xray/subscription-links.txt": [
+          "write"
+        ],
+        "/etc/xray/subscription-state.txt": [
+          "write"
+        ],
+        "/etc/xray/subscription-schedule.txt": [
+          "write"
+        ],
+        "/etc/xray/subscription-fallback.txt": [
+          "write"
+        ],
+        "/etc/xray/subscription-selection-state.txt": [
+          "write"
+        ],
+        "/etc/xray/subscription-run.pid": [
+          "write"
+        ],
+        "/etc/xray/subscription-pings.tsv": [
+          "write"
+        ],
+        "/etc/xray/subscription-health-state.txt": [
+          "write"
+        ],
+        "/usr/libexec/xray-subscription": [
+          "exec"
+        ],
+        "/etc/xray/subscription-fail-open.txt": [
+          "write"
+        ]
+      }
+    }
+  }
+}

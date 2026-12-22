@@ -1,0 +1,57 @@
+#!/bin/sh
+set -eu
+
+umask 077
+mkdir -p /etc/xray
+chmod 700 /etc/xray
+
+if [ ! -e /etc/xray/.managed-by-xray-podkop-subscription ]; then
+    : > /etc/xray/.managed-by-xray-podkop-subscription
+    : > /etc/xray/podkop-awaiting-subscription
+fi
+
+[ -e /etc/xray/subscription-fail-open.txt ] || printf 'on\n' > /etc/xray/subscription-fail-open.txt
+
+# Keep the local SOCKS endpoint available while a subscription is unavailable.
+if [ ! -s /etc/xray/config.json ]; then
+    protocol=freedom
+    [ "$(head -n 1 /etc/xray/subscription-fail-open.txt)" != off ] || protocol=blackhole
+    cat > /etc/xray/config.json <<EOF
+{
+  "log": { "loglevel": "warning" },
+  "inbounds": [{
+    "tag": "socks-in",
+    "listen": "127.0.0.1",
+    "port": 10810,
+    "protocol": "socks",
+    "settings": { "auth": "noauth", "udp": true },
+    "sniffing": { "enabled": true, "routeOnly": false, "destOverride": ["http", "tls", "quic"] }
+  }],
+  "outbounds": [
+    { "tag": "proxy", "protocol": "$protocol" },
+    { "tag": "direct", "protocol": "freedom" }
+  ],
+  "routing": {
+    "domainStrategy": "IPIfNonMatch",
+    "rules": [{ "type": "field", "network": "tcp,udp", "outboundTag": "proxy" }]
+  }
+}
+EOF
+    if [ "$protocol" = freedom ]; then
+        printf 'traffic_mode=direct\n' > /etc/xray/subscription-direct-state.txt
+    fi
+fi
+
+[ -e /etc/xray/subscription-schedule.txt ] || printf '6\n' > /etc/xray/subscription-schedule.txt
+[ -e /etc/xray/subscription-url.txt ] || : > /etc/xray/subscription-url.txt
+
+/etc/init.d/xray enable
+/etc/init.d/xray restart
+
+if [ -s /etc/xray/subscription-url.txt ]; then
+    /usr/libexec/xray-subscription cron
+fi
+
+rm -f /tmp/luci-indexcache
+rm -rf /tmp/luci-modulecache
+exit 0

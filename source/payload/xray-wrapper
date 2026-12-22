@@ -1,0 +1,36 @@
+#!/bin/sh
+set -eu
+
+PAYLOAD='/etc/xray/xray-core.tar.gz'
+BINARY='/tmp/xray-core'
+LOCK='/tmp/xray-core-extract.lock'
+
+extract() {
+    [ -x "$BINARY" ] && return 0
+    [ -f "$PAYLOAD" ] || { echo 'Xray payload is missing.' >&2; return 1; }
+
+    if mkdir "$LOCK" 2>/dev/null; then
+        tmp="${BINARY}.$$"
+        rm -f "$tmp"
+        if ! tar -xOzf "$PAYLOAD" xray > "$tmp"; then
+            rm -f "$tmp"
+            rmdir "$LOCK" 2>/dev/null || true
+            echo 'Could not unpack Xray into RAM.' >&2
+            return 1
+        fi
+        chmod 755 "$tmp"
+        mv "$tmp" "$BINARY"
+        rmdir "$LOCK" 2>/dev/null || true
+    else
+        attempt=0
+        while [ ! -x "$BINARY" ] && [ "$attempt" -lt 30 ]; do
+            sleep 1
+            attempt=$((attempt + 1))
+        done
+    fi
+
+    [ -x "$BINARY" ] || { echo 'Xray was not unpacked into RAM.' >&2; return 1; }
+}
+
+extract
+exec "$BINARY" "$@"

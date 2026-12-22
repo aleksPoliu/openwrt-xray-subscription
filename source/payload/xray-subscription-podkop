@@ -1,0 +1,42 @@
+#!/bin/sh
+set -eu
+
+[ -x /etc/init.d/podkop ] || { echo 'Podkop is not installed.' >&2; exit 1; }
+[ -x /etc/init.d/xray ] || { echo 'Xray service is not installed.' >&2; exit 1; }
+
+/etc/init.d/xray enable
+ready=0
+for attempt in 1 2 3 4 5; do
+    if netstat -lnt 2>/dev/null | grep -q '127.0.0.1:10810[[:space:]]'; then
+        ready=1
+        break
+    fi
+    sleep 1
+done
+[ "$ready" -eq 1 ] || { echo 'Xray SOCKS port did not open; Podkop was left unchanged.' >&2; exit 1; }
+
+section="$(uci show podkop | sed -n 's/^podkop\.\([^=]*\)=section$/\1/p' | head -n 1)"
+[ -n "$section" ] || { echo 'No Podkop section found.' >&2; exit 1; }
+
+backup=/etc/xray/podkop-before-subscription.uci
+if [ ! -e "$backup" ]; then
+    umask 077
+    uci export podkop > "$backup.tmp"
+    mv "$backup.tmp" "$backup"
+fi
+
+uci set "podkop.$section.connection_type=proxy"
+uci set "podkop.$section.proxy_config_type=outbound"
+uci set "podkop.$section.outbound_json={\"type\":\"socks\",\"tag\":\"proxy\",\"server\":\"127.0.0.1\",\"server_port\":10810,\"version\":\"5\"}"
+uci commit podkop
+
+if ! /etc/init.d/podkop enable || ! /etc/init.d/podkop restart; then
+    uci import podkop < "$backup"
+    uci commit podkop
+    /etc/init.d/podkop restart || true
+    echo 'Podkop could not restart; its previous settings were restored.' >&2
+    exit 1
+fi
+
+rm -f /etc/xray/podkop-awaiting-subscription
+exit 0

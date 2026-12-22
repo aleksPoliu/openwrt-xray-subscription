@@ -1,0 +1,1079 @@
+#!/bin/sh
+
+# Subscription manager for the local Xray instance. It intentionally accepts
+# only VLESS links, because this installation renders VLESS into Xray JSON.
+
+XRAY_DIR='/etc/xray'
+URL_FILE="$XRAY_DIR/subscription-url.txt"
+HWID_FILE="$XRAY_DIR/subscription-hwid.txt"
+HWID_MACHINE_FILE='/etc/machine-id'
+HWID_MAC_FILE='/sys/class/net/br-lan/address'
+HWID_RANDOM_FILE='/proc/sys/kernel/random/uuid'
+LINKS_FILE="$XRAY_DIR/subscription-links.txt"
+STATE_FILE="$XRAY_DIR/subscription-state.txt"
+SCHEDULE_FILE="$XRAY_DIR/subscription-schedule.txt"
+FALLBACK_FILE="$XRAY_DIR/subscription-fallback.txt"
+SELECTION_FILE="$XRAY_DIR/subscription-selection-state.txt"
+PINGS_FILE="$XRAY_DIR/subscription-pings.tsv"
+HEALTH_FILE="$XRAY_DIR/subscription-health-state.txt"
+DIRECT_FILE="$XRAY_DIR/subscription-direct-state.txt"
+FAIL_OPEN_FILE="$XRAY_DIR/subscription-fail-open.txt"
+NEXT_RECOVERY_FILE='/tmp/xray-subscription-next-recovery'
+RUN_FILE="$XRAY_DIR/subscription-run.pid"
+RUN_LOG="$XRAY_DIR/subscription-run.log"
+EVENT_LOG="$XRAY_DIR/connection-events.log"
+SOURCE_FILE="$XRAY_DIR/source.txt"
+CONFIG_FILE="$XRAY_DIR/config.json"
+LOCK_DIR='/tmp/xray-subscription.lock'
+CRON_FILE='/etc/crontabs/root'
+CRON_MARKER='# xray-subscription'
+HEALTH_CRON_MARKER='# xray-subscription-health'
+PROBE_PORT='10811'
+PROBE_URL='https://www.gstatic.com/generate_204'
+
+say() {
+    printf '%s\n' "$*"
+}
+
+now() {
+    date '+%Y-%m-%dT%H:%M:%S%z'
+}
+
+valid_hwid() {
+    LC_ALL=C printf '%s\n' "$1" | LC_ALL=C grep -Eq '^[A-Za-z0-9=-]{10,64}$'
+}
+
+subscription_hwid() {
+    hwid_value="$(head -n 1 "$HWID_FILE" 2>/dev/null | tr -d '\r\n')"
+    if valid_hwid "$hwid_value"; then
+        printf '%s' "$hwid_value"
+        return 0
+    fi
+
+    hwid_value="$(cat "$HWID_MACHINE_FILE" 2>/dev/null | tr -d '\r\n')"
+    if ! valid_hwid "$hwid_value"; then
+        hwid_value="$(uci -q get 'system.@system[0].hostname' 2>/dev/null || true)-xray"
+    fi
+    if ! valid_hwid "$hwid_value"; then
+        hwid_value="$(cat "$HWID_MAC_FILE" 2>/dev/null | tr -d ':\r\n')"
+    fi
+    if ! valid_hwid "$hwid_value"; then
+        hwid_value="$(cat "$HWID_RANDOM_FILE" 2>/dev/null | tr -d '\r\n')"
+    fi
+    valid_hwid "$hwid_value" || return 1
+
+    umask 077
+    mkdir -p "$XRAY_DIR" || return 1
+    printf '%s\n' "$hwid_value" > "$HWID_FILE.$$" || return 1
+    mv "$HWID_FILE.$$" "$HWID_FILE" || return 1
+    printf '%s' "$hwid_value"
+}
+
+event_log() {
+    umask 077
+    if [ -f "$EVENT_LOG" ] && [ "$(wc -c < "$EVENT_LOG")" -gt 131072 ]; then
+        mv "$EVENT_LOG" "$EVENT_LOG.1"
+    fi
+    printf '%s subscription %s\n' "$(now)" "$*" >> "$EVENT_LOG"
+}
+
+write_state() {
+    result="$1"
+    message="$2"
+    count="$3"
+    checksum="$4"
+    tmp="$STATE_FILE.$$"
+
+    umask 077
+    {
+        printf 'result=%s\n' "$result"
+        printf 'updated_at=%s\n' "$(now)"
+        printf 'links=%s\n' "$count"
+        printf 'checksum=%s\n' "$checksum"
+        printf 'message=%s\n' "$(printf '%s' "$message" | tr '\n\r' '  ')"
+    } > "$tmp" && mv "$tmp" "$STATE_FILE"
+}
+
+url_decode() {
+    printf '%s' "$1" | awk '
+        function hex(c) {
+            return index("0123456789abcdef", tolower(c)) - 1
+        }
+        {
+            out = ""
+            for (i = 1; i <= length($0); i++) {
+                c = substr($0, i, 1)
+                if (c == "+") {
+                    out = out " "
+                } else if (c == "%" && i + 2 <= length($0) &&
+                           hex(substr($0, i + 1, 1)) >= 0 &&
+                           hex(substr($0, i + 2, 1)) >= 0) {
+                    out = out sprintf("%c", hex(substr($0, i + 1, 1)) * 16 + hex(substr($0, i + 2, 1)))
+                    i += 2
+                } else {
+                    out = out c
+                }
+            }
+            printf "%s", out
+        }
+    '
+}
+
+json_quote() {
+    escaped="$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e ':a;N;$!ba;s/\n/\\n/g' -e 's/\r/\\r/g')"
+    printf '"%s"' "$escaped"
+}
+
+query_value() {
+    key="$1"
+    value="$(printf '%s' "$QUERY" | tr '&' '\n' | sed -n "s/^${key}=//p" | head -n 1)"
+    url_decode "$value"
+}
+
+json_csv() {
+    value="$1"
+    [ -n "$value" ] || value='h2,http/1.1'
+    printf '%s' "$value" | awk -F ',' '
+        BEGIN { printf "[" }
+        {
+            for (i = 1; i <= NF; i++) {
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", $i)
+                if ($i == "") continue
+                if (n++) printf ","
+                gsub(/\\/, "\\\\", $i)
+                gsub(/\"/, "\\\"", $i)
+                printf "\"%s\"", $i
+            }
+        }
+        END { printf "]" }
+    '
+}
+
+is_valid_json() {
+    [ -n "$1" ] || return 1
+    command -v jsonfilter >/dev/null 2>&1 || return 1
+    printf '%s' "$1" | jsonfilter -e '@' >/dev/null 2>&1
+}
+
+render_vless_config() {
+    link="$1"
+    out="$2"
+    socks_port="${3:-10810}"
+
+    case "$link" in
+        vless://*) ;;
+        *) return 1 ;;
+    esac
+
+    rest="${link#vless://}"
+    rest="${rest%%#*}"
+    case "$rest" in
+        *\?*) authority="${rest%%\?*}"; QUERY="${rest#*\?}" ;;
+        *) authority="$rest"; QUERY='' ;;
+    esac
+
+    case "$authority" in
+        *@*) user_encoded="${authority%@*}"; server="${authority#*@}" ;;
+        *) return 1 ;;
+    esac
+
+    case "$server" in
+        \[*\]:*) host="${server%%]*}"; host="${host#\[}"; port="${server##*:}" ;;
+        *:*) host="${server%:*}"; port="${server##*:}" ;;
+        *) host="$server"; port='443' ;;
+    esac
+
+    case "$port" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+
+    user_id="$(url_decode "$user_encoded")"
+    network="$(query_value type)"
+    security="$(query_value security)"
+    sni="$(query_value sni)"
+    host_header="$(query_value host)"
+    fingerprint="$(query_value fp)"
+    alpn="$(query_value alpn)"
+    allow_insecure="$(query_value allowInsecure)"
+    flow="$(query_value flow)"
+    header_type="$(query_value headerType)"
+    path="$(query_value path)"
+    mode="$(query_value mode)"
+    service_name="$(query_value serviceName)"
+    public_key="$(query_value pbk)"
+    short_id="$(query_value sid)"
+    spider_x="$(query_value spx)"
+    xhttp_extra="$(query_value extra)"
+
+    [ -n "$network" ] || network='tcp'
+    [ -n "$security" ] || security='none'
+    [ -n "$fingerprint" ] || fingerprint='firefox'
+    [ -n "$sni" ] || sni="$host"
+    [ -n "$path" ] || path='/'
+    [ -n "$mode" ] || mode='packet-up'
+    [ -n "$spider_x" ] || spider_x='/'
+
+    case "$network" in
+        tcp|xhttp|ws|grpc) ;;
+        *) return 1 ;;
+    esac
+    case "$security" in
+        none|tls|reality) ;;
+        *) return 1 ;;
+    esac
+
+    case "$allow_insecure" in
+        1|true) allow_insecure_json='true' ;;
+        *) allow_insecure_json='false' ;;
+    esac
+
+    stream=',"streamSettings":{"network":'
+    stream="$stream$(json_quote "$network"),\"security\":$(json_quote "$security")"
+
+    case "$security" in
+        tls)
+            stream="$stream,\"tlsSettings\":{\"serverName\":$(json_quote "$sni"),\"fingerprint\":$(json_quote "$fingerprint"),\"allowInsecure\":$allow_insecure_json,\"alpn\":$(json_csv "$alpn")}" ;;
+        reality)
+            stream="$stream,\"realitySettings\":{\"serverName\":$(json_quote "$sni"),\"fingerprint\":$(json_quote "$fingerprint"),\"publicKey\":$(json_quote "$public_key"),\"shortId\":$(json_quote "$short_id"),\"spiderX\":$(json_quote "$spider_x")}" ;;
+    esac
+
+    case "$network" in
+        tcp)
+            [ -n "$header_type" ] || header_type='none'
+            stream="$stream,\"tcpSettings\":{\"header\":{\"type\":$(json_quote "$header_type")}}" ;;
+        ws)
+            stream="$stream,\"wsSettings\":{\"path\":$(json_quote "$path")"
+            [ -n "$host_header" ] && stream="$stream,\"headers\":{\"Host\":$(json_quote "$host_header")}"
+            stream="$stream}" ;;
+        grpc)
+            stream="$stream,\"grpcSettings\":{\"serviceName\":$(json_quote "$service_name")}" ;;
+        xhttp)
+            [ -n "$host_header" ] || host_header="$sni"
+            if ! is_valid_json "$xhttp_extra"; then
+                xhttp_extra='{}'
+            fi
+            stream="$stream,\"xhttpSettings\":{\"host\":$(json_quote "$host_header"),\"path\":$(json_quote "$path"),\"mode\":$(json_quote "$mode"),\"extra\":$xhttp_extra}" ;;
+    esac
+    stream="$stream}"
+
+    umask 077
+    printf '{\n  "log": { "loglevel": "warning" },\n  "inbounds": [{ "tag": "socks-in", "listen": "127.0.0.1", "port": %s, "protocol": "socks", "settings": { "auth": "noauth", "udp": true }, "sniffing": { "enabled": true, "routeOnly": false, "destOverride": ["http", "tls", "quic"] } }],\n  "outbounds": [{ "tag": "proxy", "protocol": "vless", "settings": { "vnext": [{ "address": %s, "port": %s, "users": [{ "id": %s, "encryption": "none", "flow": %s }] }] }%s }, { "tag": "direct", "protocol": "freedom" }, { "tag": "block", "protocol": "blackhole" }],\n  "routing": { "domainStrategy": "IPIfNonMatch", "rules": [{ "type": "field", "protocol": ["bittorrent"], "outboundTag": "block" }, { "type": "field", "network": "tcp,udp", "outboundTag": "proxy" }] }\n}\n' \
+        "$socks_port" "$(json_quote "$host")" "$port" "$(json_quote "$user_id")" "$(json_quote "$flow")" "$stream" > "$out"
+}
+
+link_key() {
+    case "$1" in
+        *#*) printf '%s' "${1#*#}" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+find_matching_link() {
+    old_link="$1"
+    old_key="$(link_key "$old_link")"
+    awk -v key="$old_key" '
+        {
+            split($0, parts, "#")
+            if ((length(parts) > 1 ? parts[2] : $0) == key) {
+                print
+                exit
+            }
+        }
+    ' "$LINKS_FILE"
+}
+
+fallback_keys() {
+    sed '/^[[:space:]]*$/d;s/[[:space:]]*$//' "$FALLBACK_FILE" 2>/dev/null
+}
+
+is_fallback_key() {
+    key="$1"
+    [ -n "$key" ] && fallback_keys | grep -Fqx "$key"
+}
+
+fallback_link() {
+    key="$1"
+    [ -n "$key" ] || return 1
+    awk -v key="$key" '
+        {
+            split($0, parts, "#")
+            if ((length(parts) > 1 ? parts[2] : $0) == key) {
+                print
+                exit
+            }
+        }
+    ' "$LINKS_FILE"
+}
+
+write_selection() {
+    link="$1"
+    latency="$2"
+    mode="$3"
+    role="${4:-primary}"
+    tmp="$SELECTION_FILE.$$"
+
+    umask 077
+    {
+        printf 'active_server=%s\n' "$(link_key "$link")"
+        printf 'latency_ms=%s\n' "$latency"
+        printf 'selection_mode=%s\n' "$mode"
+        printf 'selection_role=%s\n' "$role"
+        printf 'probed_at=%s\n' "$(now)"
+    } > "$tmp" && mv "$tmp" "$SELECTION_FILE"
+}
+
+current_selection_mode() {
+    mode="$(sed -n 's/^selection_mode=//p' "$SELECTION_FILE" 2>/dev/null | head -n 1)"
+    case "$mode" in
+        manual) printf 'manual' ;;
+        auto|primary|fallback|'') printf 'auto' ;;
+        *) printf 'auto' ;;
+    esac
+}
+
+current_selection_role() {
+    role="$(sed -n 's/^selection_role=//p' "$SELECTION_FILE" 2>/dev/null | head -n 1)"
+    case "$role" in
+        primary|fallback|manual) printf '%s' "$role" ;;
+        *)
+            case "$(sed -n 's/^selection_mode=//p' "$SELECTION_FILE" 2>/dev/null | head -n 1)" in
+                fallback) printf 'fallback' ;;
+                *) printf 'primary' ;;
+            esac ;;
+    esac
+}
+
+write_health() {
+    health_status="$1"
+    health_latency="$2"
+    health_failures="$3"
+    health_link="$4"
+    tmp="$HEALTH_FILE.$$"
+
+    umask 077
+    {
+        printf 'active_status=%s\n' "$health_status"
+        printf 'active_latency_ms=%s\n' "$health_latency"
+        printf 'consecutive_failures=%s\n' "$health_failures"
+        printf 'last_active_check=%s\n' "$(now)"
+        printf 'active_server=%s\n' "$(link_key "$health_link")"
+    } > "$tmp" && mv "$tmp" "$HEALTH_FILE"
+}
+
+health_failures() {
+    sed -n 's/^consecutive_failures=//p' "$HEALTH_FILE" 2>/dev/null | head -n 1
+}
+
+port_ready() {
+    netstat -lnt 2>/dev/null | grep -q "127.0.0.1:$1"
+}
+
+restart_xray() {
+    /etc/init.d/xray restart
+}
+
+direct_active() {
+    [ -s "$DIRECT_FILE" ]
+}
+
+fail_open_enabled() {
+    [ "$(head -n 1 "$FAIL_OPEN_FILE" 2>/dev/null)" != off ]
+}
+
+render_failure_config() {
+    failure_target=$1
+    failure_protocol=$2
+    case "$failure_protocol" in freedom|blackhole) ;; *) return 1 ;; esac
+    cat > "$failure_target" <<EOF
+{
+  "log": { "loglevel": "warning" },
+  "inbounds": [{ "tag": "socks-in", "listen": "127.0.0.1", "port": 10810,
+    "protocol": "socks", "settings": { "auth": "noauth", "udp": true },
+    "sniffing": { "enabled": true, "routeOnly": false, "destOverride": ["http", "tls", "quic"] } }],
+  "outbounds": [{ "tag": "proxy", "protocol": "$failure_protocol" }]
+}
+EOF
+}
+
+enable_direct_fallback() {
+    fail_open_enabled || return 1
+    direct_tmp="$XRAY_DIR/direct-config.$$.json"
+    direct_backup="$XRAY_DIR/direct-rollback.$$.json"
+    umask 077
+    render_failure_config "$direct_tmp" freedom || return 1
+    if ! xray run -test -config "$direct_tmp" >/dev/null 2>&1; then
+        rm -f "$direct_tmp"
+        event_log 'direct fallback failed: Xray rejected the configuration'
+        return 1
+    fi
+    direct_changed=1
+    cmp -s "$direct_tmp" "$CONFIG_FILE" && direct_changed=0
+    if [ "$direct_changed" -eq 1 ] || ! port_ready 10810; then
+        [ ! -f "$CONFIG_FILE" ] || cp "$CONFIG_FILE" "$direct_backup" || return 1
+        mv "$direct_tmp" "$CONFIG_FILE" || return 1
+        if ! restart_xray; then
+            if [ -f "$direct_backup" ]; then
+                mv "$direct_backup" "$CONFIG_FILE"
+                restart_xray || true
+            fi
+            event_log 'direct fallback failed: Xray could not restart'
+            return 1
+        fi
+        event_log 'all VPN servers unavailable; enabled direct internet through local SOCKS'
+    fi
+    rm -f "$direct_tmp" "$direct_backup"
+    if ! direct_active; then
+        {
+            printf 'traffic_mode=direct\n'
+            printf 'direct_since=%s\n' "$(now)"
+        } > "$DIRECT_FILE.$$" && mv "$DIRECT_FILE.$$" "$DIRECT_FILE"
+        printf '%s\n' "$(( $(date +%s) + 300 ))" > "$NEXT_RECOVERY_FILE"
+    fi
+    say 'VPN is unavailable; direct internet is enabled.'
+}
+
+configure_traffic_policy() {
+    if direct_active && ! fail_open_enabled; then
+        policy_tmp="$XRAY_DIR/blocked-config.$$.json"
+        render_failure_config "$policy_tmp" blackhole || return 1
+        xray run -test -config "$policy_tmp" >/dev/null 2>&1 || { rm -f "$policy_tmp"; return 1; }
+        cp "$CONFIG_FILE" "$CONFIG_FILE.policy-backup" || return 1
+        mv "$policy_tmp" "$CONFIG_FILE" || return 1
+        if ! restart_xray; then
+            mv "$CONFIG_FILE.policy-backup" "$CONFIG_FILE"
+            restart_xray || true
+            return 1
+        fi
+        rm -f "$DIRECT_FILE" "$CONFIG_FILE.policy-backup"
+        event_log 'direct fallback disabled by the user; unavailable VPN traffic is blocked'
+    fi
+}
+
+check_cached_after_refresh_error() {
+    event_log 'subscription refresh failed; checking the cached VPN before deciding traffic mode'
+    health_check nested || true
+}
+
+watchdog() {
+    configure_traffic_policy || return 1
+    [ -s "$SOURCE_FILE" ] || [ -s "$LINKS_FILE" ] || return 0
+    if direct_active; then
+        recovery_at="$(cat "$NEXT_RECOVERY_FILE" 2>/dev/null)"
+        case "$recovery_at" in ''|*[!0-9]*) recovery_at=0 ;; esac
+        [ "$(date +%s)" -ge "$recovery_at" ] || return 0
+        printf '%s\n' "$(( $(date +%s) + 300 ))" > "$NEXT_RECOVERY_FILE"
+        if [ -s "$URL_FILE" ]; then
+            update_subscription
+            return $?
+        fi
+    fi
+    health_check nested confirm
+}
+
+probe_link() {
+    link="$1"
+    tmp_config="/tmp/xray-subscription-probe.$$.json"
+    tmp_log="/tmp/xray-subscription-probe.$$.log"
+
+    command -v curl >/dev/null 2>&1 || {
+        event_log 'probe failed: curl is missing'
+        return 1
+    }
+    render_vless_config "$link" "$tmp_config" "$PROBE_PORT" || {
+        event_log 'probe failed: unsupported VLESS format'
+        return 1
+    }
+    xray_error="$(xray run -test -config "$tmp_config" 2>&1)"
+    xray_test_result=$?
+    if [ "$xray_test_result" -ne 0 ]; then
+        xray_error="$(printf '%s' "$xray_error" | tr '\n\r' '  ')"
+        event_log "probe failed: Xray rejected generated configuration: $xray_error"
+        rm -f "$tmp_config"
+        return 1
+    fi
+
+    xray run -config "$tmp_config" > "$tmp_log" 2>&1 &
+    probe_pid=$!
+    ready=0
+    for attempt in 1 2 3 4 5; do
+        if port_ready "$PROBE_PORT"; then
+            ready=1
+            break
+        fi
+        sleep 1
+    done
+
+    if [ "$ready" -eq 1 ]; then
+        elapsed="$(curl -fsS --connect-timeout 3 --max-time 6 -o /dev/null -w '%{time_total}' -x "socks5h://127.0.0.1:$PROBE_PORT" "$PROBE_URL" 2>/dev/null)"
+        curl_result=$?
+    else
+        curl_result=1
+        event_log 'probe failed: temporary Xray port did not open'
+    fi
+
+    kill "$probe_pid" 2>/dev/null || true
+    wait "$probe_pid" 2>/dev/null || true
+    rm -f "$tmp_config" "$tmp_log"
+    [ "$curl_result" -eq 0 ] || {
+        event_log "probe failed: HTTP via SOCKS exit code $curl_result"
+        return 1
+    }
+    printf '%s' "$elapsed" | awk '/^[0-9]+(\.[0-9]+)?$/ { printf "%.0f", $1 * 1000 }'
+}
+
+is_lower_latency() {
+    latency_a="$1"
+    latency_b="$2"
+    [ -z "$latency_b" ] || awk -v a="$latency_a" -v b="$latency_b" 'BEGIN { exit !(a < b) }'
+}
+
+select_best() {
+    requested_mode="${1:-auto}"
+    skip_key="$(link_key "${2:-}")"
+    case "$requested_mode" in
+        manual|auto) ;;
+        *) requested_mode='auto' ;;
+    esac
+    [ -s "$LINKS_FILE" ] || { say 'ERROR: update the subscription first'; return 1; }
+    best_link=''
+    best_latency=''
+    candidate_number=0
+    pings_tmp="${PINGS_FILE}.$$"
+    umask 077
+    : > "$pings_tmp"
+    event_log 'checking cached subscription servers'
+
+    while IFS= read -r candidate; do
+        [ -n "$candidate" ] || continue
+        candidate_number=$((candidate_number + 1))
+        candidate_key="$(link_key "$candidate")"
+        [ -n "$skip_key" ] && [ "$candidate_key" = "$skip_key" ] && continue
+        is_fallback_key "$candidate_key" && continue
+        latency="$(probe_link "$candidate")"
+        if [ -z "$latency" ]; then
+            printf '%s\t%s\t%s\n' "$(link_key "$candidate")" '-' 'primary' >> "$pings_tmp"
+            event_log "server $candidate_number: unavailable"
+            continue
+        fi
+        printf '%s\t%s\t%s\n' "$(link_key "$candidate")" "$latency" 'primary' >> "$pings_tmp"
+        event_log "server $candidate_number: ${latency} ms"
+        if is_lower_latency "$latency" "$best_latency"; then
+            best_link="$candidate"
+            best_latency="$latency"
+        fi
+    done < "$LINKS_FILE"
+
+    selection_role='primary'
+    if [ -z "$best_link" ] && [ -s "$FALLBACK_FILE" ]; then
+        selection_role='fallback'
+        while IFS= read -r reserve_key; do
+            [ -n "$reserve_key" ] || continue
+            [ -n "$skip_key" ] && [ "$reserve_key" = "$skip_key" ] && continue
+            candidate="$(fallback_link "$reserve_key")"
+            [ -n "$candidate" ] || continue
+            latency="$(probe_link "$candidate")"
+            if [ -n "$latency" ]; then
+                printf '%s\t%s\t%s\n' "$(link_key "$candidate")" "$latency" 'fallback' >> "$pings_tmp"
+                event_log "reserve server: ${latency} ms"
+                best_link="$candidate"
+                best_latency="$latency"
+                break
+            fi
+            printf '%s\t%s\t%s\n' "$(link_key "$candidate")" '-' 'fallback' >> "$pings_tmp"
+            event_log 'reserve server: unavailable'
+        done < "$FALLBACK_FILE"
+    fi
+
+    mv "$pings_tmp" "$PINGS_FILE"
+
+    if [ -z "$best_link" ]; then
+        event_log 'no VPN server passed the availability check'
+        enable_direct_fallback || true
+        say 'ERROR: no subscription server passed the availability check'
+        return 1
+    fi
+
+    apply_link "$best_link" || {
+        event_log 'selected server could not be applied'
+        return 1
+    }
+    write_selection "$best_link" "$best_latency" "$requested_mode" "$selection_role"
+    write_health 'online' "$best_latency" '0' "$best_link"
+    event_log "selected $selection_role server in $requested_mode mode at ${best_latency} ms"
+    say "Best $selection_role server: $(link_key "$best_link") (${best_latency} ms)."
+}
+
+selection_running() {
+    [ -f "$RUN_FILE" ] || return 1
+    run_pid="$(cat "$RUN_FILE" 2>/dev/null)"
+    case "$run_pid" in
+        ''|*[!0-9]*) return 0 ;;
+        *) kill -0 "$run_pid" 2>/dev/null ;;
+    esac
+}
+
+start_background() {
+    task="$1"
+    if selection_running; then
+        say 'Server check is already running.'
+        return 0
+    fi
+
+    umask 077
+    printf 'starting\n' > "$RUN_FILE"
+    (trap '' HUP; exec /bin/sh "$0" worker "$task") > "$RUN_LOG" 2>&1 < /dev/null &
+    say 'Server check started in the background.'
+}
+
+cleanup_task() {
+    rm -f "$RUN_FILE" "$LOCK_DIR/pid"
+    rmdir "$LOCK_DIR" 2>/dev/null || true
+}
+
+run_task() {
+    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+        owner_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null)"
+        case "$owner_pid" in
+            ''|*[!0-9]*) say 'Server check is already running.'; return 75 ;;
+        esac
+        if kill -0 "$owner_pid" 2>/dev/null; then
+            say 'Server check is already running.'
+            return 75
+        fi
+        rm -f "$LOCK_DIR/pid"
+        rmdir "$LOCK_DIR" 2>/dev/null || return 75
+        mkdir "$LOCK_DIR" 2>/dev/null || return 75
+    fi
+    umask 077
+    printf '%s\n' "$$" > "$LOCK_DIR/pid"
+    printf '%s\n' "$$" > "$RUN_FILE"
+    trap cleanup_task 0
+    trap 'exit 1' HUP INT TERM
+    "$@"
+}
+
+health_check() {
+    nested="${1:-}"
+    if [ "$nested" != 'nested' ] && selection_running; then
+        say 'Server check is already running.'
+        return 0
+    fi
+
+    HEALTH_OUTCOME=''
+    active_link="$(sed -n '1 { s/[[:space:]]*$//; p; }' "$SOURCE_FILE" 2>/dev/null)"
+    case "$active_link" in
+        vless://*) ;;
+        *)
+            if [ -s "$LINKS_FILE" ]; then
+                select_best "$(current_selection_mode)"
+                return $?
+            fi
+            enable_direct_fallback || true
+            say 'ERROR: no active VLESS server to check'
+            return 1 ;;
+    esac
+
+    active_latency="$(probe_link "$active_link")"
+    if [ -z "$active_latency" ] && [ "${2:-}" = confirm ]; then
+        active_latency="$(probe_link "$active_link")"
+    fi
+    if [ -n "$active_latency" ]; then
+        if direct_active || ! port_ready 10810; then
+            apply_link "$active_link" || return 1
+            event_log 'VPN recovered; restored VPN routing from direct internet'
+        fi
+        previous_failures="$(health_failures)"
+        write_health 'online' "$active_latency" '0' "$active_link"
+        write_selection "$active_link" "$active_latency" "$(current_selection_mode)" "$(current_selection_role)"
+        case "$previous_failures" in
+            ''|0) ;;
+            *) event_log "active server recovered after $previous_failures failed checks" ;;
+        esac
+        HEALTH_OUTCOME='online'
+        say "Active server is online (${active_latency} ms)."
+        return 0
+    fi
+
+    failures="$(health_failures)"
+    case "$failures" in ''|*[!0-9]*) failures=0 ;; esac
+    failures=$((failures + 1))
+    write_health 'offline' '' "$failures" "$active_link"
+    event_log "active server check failed $failures time(s)"
+
+    mode="$(current_selection_mode)"
+    event_log "active server failed; selecting a replacement in $mode mode"
+    if select_best "$mode" "$active_link"; then
+        HEALTH_OUTCOME='switched'
+        say 'Active server failed; a replacement server was selected.'
+        return 0
+    fi
+
+    HEALTH_OUTCOME='offline'
+    say 'ERROR: active server failed and no replacement server passed the check.'
+    return 1
+}
+
+apply_link() {
+    link="$1"
+    tmp_config="/tmp/xray-subscription-config.$$.json"
+
+    render_vless_config "$link" "$tmp_config" || {
+        rm -f "$tmp_config"
+        event_log 'cannot apply server: unsupported VLESS format'
+        say 'ERROR: the selected server uses an unsupported VLESS format'
+        return 1
+    }
+
+    xray_error=''
+    if command -v xray >/dev/null 2>&1; then
+        xray_error="$(xray run -test -config "$tmp_config" 2>&1)"
+        xray_test_result=$?
+    else
+        xray_test_result=0
+    fi
+
+    if [ "$xray_test_result" -ne 0 ]; then
+        rm -f "$tmp_config"
+        event_log 'cannot apply server: Xray rejected generated configuration'
+        say "ERROR: Xray rejected the generated server configuration: $xray_error"
+        return 1
+    fi
+
+    config_changed=1
+    cmp -s "$tmp_config" "$CONFIG_FILE" 2>/dev/null && config_changed=0
+    umask 077
+    mv "$tmp_config" "$CONFIG_FILE"
+    printf '%s\n' "$link" > "$SOURCE_FILE"
+
+    if [ "$config_changed" -eq 1 ] || ! port_ready 10810; then
+        restart_xray || return 1
+        event_log 'applied server and restarted Xray'
+        say 'Applied server and restarted Xray.'
+    else
+        event_log 'selected server configuration already active'
+        say 'Selected server is already active.'
+    fi
+
+    rm -f "$DIRECT_FILE" "$NEXT_RECOVERY_FILE"
+
+    if [ -f "$XRAY_DIR/podkop-awaiting-subscription" ]; then
+        if [ -x /usr/libexec/xray-subscription-podkop ]; then
+            podkop_activation='/usr/libexec/xray-subscription-podkop'
+        else
+            podkop_activation=''
+        fi
+        if { [ -n "$podkop_activation" ] && "$podkop_activation"; } ||
+           { [ -z "$podkop_activation" ] && /etc/init.d/podkop enable && /etc/init.d/podkop start; }; then
+            rm -f "$XRAY_DIR/podkop-awaiting-subscription"
+            event_log 'started Podkop with the selected Xray server'
+        else
+            event_log 'Podkop could not start after the first server selection'
+            return 1
+        fi
+    fi
+
+    return 0
+}
+
+extract_vless_links() {
+    tr '\r' '\n' < "$1" | sed -n 's/^[[:space:]]*\(vless:\/\/[^[:space:]]*\)[[:space:]]*$/\1/p' | awk '!seen[$0]++'
+}
+
+decode_subscription() {
+    input="$1"
+    output="$2"
+    compact="${input}.compact"
+    decoded="${input}.decoded"
+
+    extract_vless_links "$input" > "$output"
+    [ -s "$output" ] && return 0
+
+    tr -d '\r\n\t ' < "$input" | tr '_-' '/+' > "$compact"
+    if ! base64 -d "$compact" > "$decoded" 2>/dev/null; then
+        base64 -D "$compact" > "$decoded" 2>/dev/null || true
+    fi
+    rm -f "$compact"
+    [ -s "$decoded" ] || { rm -f "$decoded"; return 1; }
+    extract_vless_links "$decoded" > "$output"
+    rm -f "$decoded"
+    [ -s "$output" ]
+}
+
+links_checksum() {
+    input="$1"
+
+    if command -v cksum >/dev/null 2>&1; then
+        cksum < "$input" | awk '{ print $1 "-" $2 }'
+    elif command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$input" | awk '{ print $1 }'
+    elif command -v md5sum >/dev/null 2>&1; then
+        md5sum "$input" | awk '{ print $1 }'
+    else
+        wc -l < "$input" | tr -d ' '
+    fi
+}
+
+update_subscription() {
+    [ -s "$URL_FILE" ] || {
+        event_log 'refresh failed: subscription URL is empty'
+        write_state 'error' 'Subscription URL is empty.' '0' ''
+        say 'ERROR: subscription URL is empty'
+        return 1
+    }
+
+    url="$(sed -n '1 { s/[[:space:]]*$//; p; }' "$URL_FILE")"
+    case "$url" in
+        https://*|http://*) ;;
+        *)
+            event_log 'refresh failed: invalid subscription URL'
+            write_state 'error' 'Subscription URL must start with http:// or https://.' '0' ''
+            say 'ERROR: invalid subscription URL'
+            return 1 ;;
+    esac
+
+    event_log 'refresh started'
+
+    response="$(mktemp /tmp/xray-subscription-response.XXXXXX)" || return 1
+    links_tmp="$(mktemp /tmp/xray-subscription-links.XXXXXX)" || { rm -f "$response"; return 1; }
+    hwid="$(subscription_hwid)" || {
+        event_log 'refresh failed: could not create a valid device identifier'
+        write_state 'error' 'Could not create a valid subscription device identifier.' '0' ''
+        rm -f "$response" "$links_tmp"
+        check_cached_after_refresh_error
+        return 1
+    }
+
+    if command -v curl >/dev/null 2>&1; then
+        fetch_result=1
+        if port_ready '10810' &&
+           curl -fsSL --connect-timeout 8 --max-time 35 --noproxy '' \
+               -x socks5h://127.0.0.1:10810 \
+               -A 'OpenWrt-Xray-Subscription/1.0' -H "X-HWID: $hwid" \
+               "$url" -o "$response" &&
+           [ -s "$response" ]; then
+            fetch_result=0
+            event_log 'refresh downloaded through local Xray SOCKS'
+        else
+            event_log 'refresh through Xray failed; trying direct WAN'
+            curl -fsSL --connect-timeout 8 --max-time 35 \
+                -A 'OpenWrt-Xray-Subscription/1.0' -H "X-HWID: $hwid" \
+                "$url" -o "$response"
+            fetch_result=$?
+            [ "$fetch_result" -ne 0 ] || event_log 'refresh downloaded through direct WAN'
+        fi
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -T 90 -U 'OpenWrt-Xray-Subscription/1.0' --header="X-HWID: $hwid" -O "$response" "$url"
+        fetch_result=$?
+    else
+        event_log 'refresh failed: curl and wget are missing'
+        write_state 'error' 'Neither curl nor wget is available.' '0' ''
+        say 'ERROR: curl or wget is required'
+        rm -f "$response" "$links_tmp"
+        return 1
+    fi
+    if [ "$fetch_result" -ne 0 ] || [ ! -s "$response" ]; then
+        event_log "refresh download failed with exit code $fetch_result"
+        write_state 'error' 'Could not download the subscription.' '0' ''
+        say 'ERROR: could not download subscription'
+        rm -f "$response" "$links_tmp"
+        check_cached_after_refresh_error
+        return 1
+    fi
+
+    if ! decode_subscription "$response" "$links_tmp"; then
+        event_log 'refresh failed: no supported VLESS links in response'
+        write_state 'error' 'No supported VLESS links found in the response.' '0' ''
+        say 'ERROR: no supported VLESS links found'
+        rm -f "$response" "$links_tmp"
+        check_cached_after_refresh_error
+        return 1
+    fi
+    rm -f "$response"
+
+    link_count="$(wc -l < "$links_tmp" | tr -d ' ')"
+    event_log "refresh downloaded $link_count VLESS servers"
+    checksum="$(links_checksum "$links_tmp")"
+    old_checksum=''
+    [ -f "$STATE_FILE" ] && old_checksum="$(sed -n 's/^checksum=//p' "$STATE_FILE" | head -n 1)"
+    umask 077
+    mv "$links_tmp" "$LINKS_FILE"
+
+    mode="$(current_selection_mode)"
+    if [ "$mode" = manual ]; then
+        active_link="$(sed -n '1 { s/[[:space:]]*$//; p; }' "$SOURCE_FILE" 2>/dev/null)"
+        refreshed_link="$(find_matching_link "$active_link")"
+        if [ -n "$refreshed_link" ] && [ "$refreshed_link" != "$active_link" ]; then
+            refreshed_latency="$(probe_link "$refreshed_link")"
+            if [ -n "$refreshed_latency" ]; then
+                event_log 'refresh verified updated credentials for the manually selected server'
+                if ! apply_link "$refreshed_link"; then
+                    write_state 'error' 'Subscription was downloaded, but the manually selected server configuration could not be applied.' "$link_count" "$checksum"
+                    return 1
+                fi
+                write_selection "$refreshed_link" "$refreshed_latency" 'manual' 'manual'
+            else
+                event_log 'updated server credentials failed the probe; current traffic route kept'
+            fi
+        fi
+        event_log 'refresh checking the manually selected server only'
+        if ! health_check nested; then
+            event_log 'refresh complete: manual server and replacements failed'
+            write_state 'error' 'Subscription was updated, but the selected server and replacements are unavailable.' "$link_count" "$checksum"
+            return 1
+        fi
+
+        if [ "$checksum" = "$old_checksum" ]; then
+            result='unchanged'
+        else
+            result='updated'
+        fi
+        case "$HEALTH_OUTCOME" in
+            switched) message='The selected server failed, so a replacement was activated.' ;;
+            *) message='The manually selected server remains active.' ;;
+        esac
+        [ "$result" = updated ] && message="Subscription was updated. $message"
+        [ "$result" = unchanged ] && message="Subscription is current. $message"
+        write_state "$result" "$message" "$link_count" "$checksum"
+        event_log "refresh complete: manual server $HEALTH_OUTCOME"
+        say 'Subscription refreshed; manual selection was preserved.'
+        return 0
+    fi
+
+    if ! select_best auto; then
+        event_log 'refresh downloaded servers, but none passed the check'
+        write_state 'error' 'Servers were downloaded, but no server passed the availability check.' "$link_count" "$checksum"
+        return 1
+    fi
+
+    if [ "$checksum" = "$old_checksum" ]; then
+        result='unchanged'
+        message='Subscription is current; the fastest available server was selected.'
+    else
+        result='updated'
+        message='Subscription downloaded and the fastest available server was selected.'
+    fi
+    write_state "$result" "$message" "$link_count" "$checksum"
+    event_log "refresh complete: automatic selection ($result)"
+    say "Updated and checked: $link_count VLESS servers."
+}
+
+activate_index() {
+    index="$1"
+    case "$index" in
+        ''|*[!0-9]*|0) say 'ERROR: invalid server index'; return 1 ;;
+    esac
+    [ -s "$LINKS_FILE" ] || { say 'ERROR: update the subscription first'; return 1; }
+    link="$(sed -n "${index}p" "$LINKS_FILE")"
+    [ -n "$link" ] || { say 'ERROR: server index is outside the list'; return 1; }
+    apply_link "$link" || return 1
+    latency="$(awk -F '\t' -v key="$(link_key "$link")" '$1 == key { print $2; exit }' "$PINGS_FILE" 2>/dev/null)"
+    [ "$latency" = '-' ] && latency=''
+    write_selection "$link" "$latency" 'manual' 'manual'
+    write_health 'online' "$latency" '0' "$link"
+}
+
+set_fallback() {
+    indexes="$1"
+    case "$indexes" in
+        off|'')
+            rm -f "$FALLBACK_FILE"
+            say 'Fallback servers disabled.'
+            return 0 ;;
+    esac
+    [ -s "$LINKS_FILE" ] || { say 'ERROR: update the subscription first'; return 1; }
+    tmp="${FALLBACK_FILE}.$$"
+    umask 077
+    : > "$tmp"
+    old_ifs="$IFS"
+    IFS=','
+    set -- $indexes
+    IFS="$old_ifs"
+    for index in "$@"; do
+        case "$index" in
+            ''|*[!0-9]*|0)
+                rm -f "$tmp"
+                say 'ERROR: invalid fallback server index'
+                return 1 ;;
+        esac
+        link="$(sed -n "${index}p" "$LINKS_FILE")"
+        if [ -z "$link" ]; then
+            rm -f "$tmp"
+            say 'ERROR: fallback server index is outside the list'
+            return 1
+        fi
+        key="$(link_key "$link")"
+        grep -Fqx "$key" "$tmp" 2>/dev/null || printf '%s\n' "$key" >> "$tmp"
+    done
+    [ -s "$tmp" ] || { rm -f "$tmp"; say 'ERROR: choose at least one fallback server'; return 1; }
+    mv "$tmp" "$FALLBACK_FILE"
+    say "Fallback servers saved: $(wc -l < "$FALLBACK_FILE" | tr -d ' ')."
+}
+
+configure_cron() {
+    interval="$(sed -n '1 { s/[[:space:]]*$//; p; }' "$SCHEDULE_FILE" 2>/dev/null)"
+    case "$interval" in
+        ''|off) cron_line='' ;;
+        10m) cron_line='*/10 * * * * /usr/libexec/xray-subscription update # xray-subscription' ;;
+        30m) cron_line='*/30 * * * * /usr/libexec/xray-subscription update # xray-subscription' ;;
+        1h) cron_line='17 * * * * /usr/libexec/xray-subscription update # xray-subscription' ;;
+        6|6h) interval='6h'; cron_line='17 */6 * * * /usr/libexec/xray-subscription update # xray-subscription' ;;
+        12|12h) interval='12h'; cron_line='17 */12 * * * /usr/libexec/xray-subscription update # xray-subscription' ;;
+        24|24h) interval='24h'; cron_line='17 4 * * * /usr/libexec/xray-subscription update # xray-subscription' ;;
+        *) say 'ERROR: schedule must be off, 10m, 30m, 1h, 6h, 12h, or 24h'; return 1 ;;
+    esac
+
+    tmp="${CRON_FILE}.xray-subscription.$$"
+    mkdir -p "$(dirname "$CRON_FILE")"
+    grep -Fv "$CRON_MARKER" "$CRON_FILE" 2>/dev/null | grep -Fv "$HEALTH_CRON_MARKER" > "$tmp" || true
+    [ -n "$cron_line" ] && printf '%s\n' "$cron_line" >> "$tmp"
+    if [ -n "$cron_line" ]; then
+        printf '%s\n' '* * * * * /usr/libexec/xray-subscription watchdog > /tmp/xray-subscription-watchdog.log 2>&1 # xray-subscription-health' >> "$tmp"
+    fi
+    mv "$tmp" "$CRON_FILE"
+    printf '%s\n' "$interval" > "$SCHEDULE_FILE"
+    /etc/init.d/cron reload 2>/dev/null || /etc/init.d/cron restart 2>/dev/null || true
+    say "Schedule saved: ${interval:-off}."
+}
+
+status() {
+    [ -f "$STATE_FILE" ] && cat "$STATE_FILE"
+    [ -f "$SELECTION_FILE" ] && cat "$SELECTION_FILE"
+    [ -f "$HEALTH_FILE" ] && cat "$HEALTH_FILE"
+    if direct_active; then
+        cat "$DIRECT_FILE"
+    else
+        printf 'traffic_mode=vpn\n'
+    fi
+    printf 'fail_open=%s\n' "$(fail_open_enabled && printf on || printf off)"
+    printf 'fallback_servers=%s\n' "$(fallback_keys | tr '\n' ',' | sed 's/,$//')"
+    if selection_running; then
+        printf 'selection_running=1\n'
+    else
+        rm -f "$RUN_FILE"
+        printf 'selection_running=0\n'
+    fi
+    printf 'schedule=%s\n' "$(sed -n '1 { s/[[:space:]]*$//; p; }' "$SCHEDULE_FILE" 2>/dev/null || printf off)"
+}
+
+case "$1" in
+    update) run_task update_subscription ;;
+    start-update) start_background update ;;
+    activate) run_task activate_index "$2" ;;
+    select-best) run_task select_best ;;
+    start-select-best) start_background select-best ;;
+    health-check) run_task health_check nested ;;
+    watchdog) run_task watchdog ;;
+    traffic-policy) run_task configure_traffic_policy ;;
+    worker)
+        case "$2" in
+            update) run_task update_subscription ;;
+            select-best) run_task select_best ;;
+            *) exit 1 ;;
+        esac ;;
+    fallback) set_fallback "$2" ;;
+    cron) configure_cron ;;
+    status) status ;;
+    *)
+        say 'Usage: xray-subscription {update|start-update|activate N|select-best|start-select-best|health-check|fallback N|cron|status}'
+        exit 1 ;;
+esac
