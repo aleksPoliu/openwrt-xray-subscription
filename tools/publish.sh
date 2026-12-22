@@ -18,19 +18,25 @@ for test in tests/*.sh; do sh "$test"; done
 sh build.sh
 cp source/payload/xray-software-update "$TEMP/xray-software-update.sh"
 gh api "repos/itdoginfo/podkop/releases/tags/$PODKOP_TAG" > "$TEMP/podkop.json"
-gh release create "$TAG" --repo "$REPO" --target "$(git rev-parse HEAD)" --draft \
-    --title "Xray Subscription $VERSION" --notes-file "$NOTES"
-gh release upload "$TAG" --repo "$REPO" \
+draft=$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft 2>/dev/null || true)
+case "$draft" in
+    false) echo 'This version is already public; increase the version.' >&2; exit 1 ;;
+    true) gh release edit "$TAG" --repo "$REPO" --target "$(git rev-parse HEAD)" ;;
+    *) gh release create "$TAG" --repo "$REPO" --target "$(git rev-parse HEAD)" --draft \
+        --title "Xray Subscription $VERSION" --notes-file "$NOTES" ;;
+esac
+gh release upload "$TAG" --repo "$REPO" --clobber \
     "xray-podkop-subscription-universal-$VERSION.ipk" \
     "xray-podkop-subscription-universal-$VERSION.apk" \
     "$TEMP/xray-software-update.sh" install.sh source/payload/update-key.pub
-gh api "repos/$REPO/releases/tags/$TAG" > "$TEMP/release.json"
+release_id=$(gh api "repos/$REPO/releases" --jq ".[] | select(.tag_name == \"$TAG\") | .id")
+gh api "repos/$REPO/releases/$release_id" > "$TEMP/release.json"
 node tools/make-manifest.mjs "$TEMP/release.json" "$TEMP/podkop.json"
 openssl dgst -sha256 -sign "$SIGNING_KEY" -out updates/stable.sig updates/stable.json
 openssl dgst -sha256 -verify source/payload/update-key.pub -signature updates/stable.sig updates/stable.json
 sha256sum "xray-podkop-subscription-universal-$VERSION.apk" \
     "xray-podkop-subscription-universal-$VERSION.ipk" > SHA256SUMS
-gh release upload "$TAG" --repo "$REPO" updates/stable.json updates/stable.sig SHA256SUMS
+gh release upload "$TAG" --repo "$REPO" --clobber updates/stable.json updates/stable.sig SHA256SUMS
 # Release assets must become available before advancing the stable pointer.
 gh release edit "$TAG" --repo "$REPO" --draft=false --latest
 git add updates/stable.json updates/stable.sig SHA256SUMS

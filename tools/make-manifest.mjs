@@ -13,7 +13,10 @@ function asset(metadata, name, local) {
   const sha256 = local ? crypto.createHash('sha256').update(fs.readFileSync(local)).digest('hex') : a.digest?.replace(/^sha256:/, '');
   if (!/^[a-f0-9]{64}$/.test(sha256)) throw Error('Missing authenticated SHA256: ' + name);
   if (local && a.digest && a.digest !== 'sha256:' + sha256) throw Error('Uploaded asset differs: ' + name);
-  return { name, url: a.browser_download_url, api: a.url, sha256, size: a.size };
+  // Draft releases use a temporary "untagged-..." URL until publication.
+  const url = a.browser_download_url.replace(/\/releases\/download\/[^/]+\//,
+    '/releases/download/' + encodeURIComponent(metadata.tag_name) + '/');
+  return { name, url, api: a.url, sha256, size: a.size };
 }
 const name = 'xray-podkop-subscription-universal-' + version;
 const pv = podkop.tag_name.replace(/^v/, '');
