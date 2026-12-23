@@ -60,12 +60,18 @@ cat > "$BIN_DIR/xray" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >> "$TEST_LOG"
 config=''
+test_only=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
         -config) config="$2"; shift 2 ;;
+        -test) test_only=1; shift ;;
         *) shift ;;
     esac
 done
+if [ "$test_only" = 1 ]; then
+    rm -f "$TEST_TARGET_FILE"
+    exit 0
+fi
 if [ -n "$config" ]; then
     if grep -q 'one.example' "$config"; then
         printf one > "$TEST_TARGET_FILE"
@@ -73,12 +79,17 @@ if [ -n "$config" ]; then
         printf other > "$TEST_TARGET_FILE"
     fi
 fi
-exit 0
+# A real proxy remains alive until the probe terminates it. Synchronize readiness
+# with the mock listener instead of letting exited background jobs race later probes.
+trap 'exit 0' TERM INT
+while :; do sleep 1; done
 EOF
 cat > "$BIN_DIR/netstat" <<'EOF'
 #!/bin/sh
 printf 'tcp 0 0 127.0.0.1:10810 0.0.0.0:* LISTEN\n'
-printf 'tcp 0 0 127.0.0.1:10811 0.0.0.0:* LISTEN\n'
+if [ -s "$TEST_TARGET_FILE" ]; then
+    printf 'tcp 0 0 127.0.0.1:10811 0.0.0.0:* LISTEN\n'
+fi
 EOF
 cat > "$BIN_DIR/uci" <<'EOF'
 #!/bin/sh
