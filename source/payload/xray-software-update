@@ -147,6 +147,7 @@ snapshot() {
         usr/libexec/xray-subscription-podkop usr/libexec/xray-software-update \
         www/luci-static/resources/view/xray-xhttp/subscription.js \
         usr/share/luci/menu.d/luci-app-xray-subscription.json \
+        usr/share/luci/menu.d/luci-app-xray-xhttp.json \
         usr/share/rpcd/acl.d/luci-app-xray-subscription.json; do
         [ ! -f "$BASE/$p" ] || printf '%s\n' "$p" >> "$WORK/backup.list"
     done

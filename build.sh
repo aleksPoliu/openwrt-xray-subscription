@@ -3,7 +3,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 APK=${APK_TOOL:-apk}
 NAME=xray-podkop-subscription-universal
-VERSION=1.0.0-r14
+VERSION=1.0.0-r16
 [ "$(cat "$ROOT/source/payload/software-version.txt")" = "$VERSION" ] || {
     echo 'Build version does not match the application marker.' >&2; exit 1;
 }

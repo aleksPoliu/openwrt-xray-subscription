@@ -91,6 +91,9 @@ echo 'CPU mappings, fresh install, existing update and overwrite guards: PASS'
     test -x "$ROOTFS/usr/libexec/xray-subscription"
     test -f "$ROOTFS/services-configured"
     cmp "$PAYLOAD/xray-subscription" "$ROOTFS/usr/libexec/xray-subscription"
+    version=$(tr '.' '_' < "$PAYLOAD/software-version.txt")
+    cmp "$PAYLOAD/subscription.js" "$ROOTFS/www/luci-static/resources/view/xray-xhttp/subscription-$version.js"
+    grep -q "xray-xhttp/subscription-$version" "$ROOTFS/usr/share/luci/menu.d/luci-app-xray-subscription.json"
     cmp "$FIXTURE/LICENSE" "$ROOTFS/usr/share/licenses/xray-podkop-subscription/LICENSE.Xray"
     [ "$(tar -tzf "$XRAY_DIR/xray-core.tar.gz")" = xray ]
 
@@ -102,4 +105,25 @@ echo 'CPU mappings, fresh install, existing update and overwrite guards: PASS'
         exit 1
     fi
     echo 'Corrupt Xray archives are rejected: PASS'
+)
+
+(
+    ROOTFS="$WORKDIR/legacy-ui"
+    WORK="$WORKDIR/legacy-work"
+    PAYLOAD="$ROOT/source/payload"
+    mkdir -p "$ROOTFS/usr/share/luci/menu.d" "$WORK"
+    cat > "$ROOTFS/usr/share/luci/menu.d/luci-app-xray-xhttp.json" <<'MENU'
+{"admin/services/xray-xhttp":{"title":"Xray XHTTP","action":{"type":"view","path":"xray-xhttp/main"}},"admin/services/xray-subscription":{"action":{"type":"view","path":"xray-xhttp/subscription-v2"}}}
+MENU
+    # Test-only host adapter; the real ucode helper is checked on OpenWrt.
+    ucode() {
+        node -e 'const fs=require("fs");let m=JSON.parse(fs.readFileSync(process.argv[1]));delete m["admin/services/xray-subscription"];console.log(JSON.stringify(m))' "$2"
+    }
+    install_luci_page
+    node -e 'const fs=require("fs");let m=JSON.parse(fs.readFileSync(process.argv[1]));if(m["admin/services/xray-subscription"]||m["admin/services/xray-xhttp"].action.path!=="xray-xhttp/main")process.exit(1)' "$ROOTFS/usr/share/luci/menu.d/luci-app-xray-xhttp.json"
+    version=$(tr '.' '_' < "$PAYLOAD/software-version.txt")
+    grep -q "subscription-$version" "$ROOTFS/usr/share/luci/menu.d/luci-app-xray-subscription.json"
+    node -e 'const fs=require("fs");const root=process.argv[1];const menu=JSON.parse(fs.readFileSync(root+"/usr/share/luci/menu.d/luci-app-xray-subscription.json"));const path=menu["admin/services/xray-subscription"].action.path.replace(/\./g,"/");if(!fs.existsSync(root+"/www/luci-static/resources/view/"+path+".js"))throw Error("LuCI class path does not resolve to an installed resource")' "$ROOTFS"
+    install_luci_page
+    echo 'Legacy duplicate route removed; XHTTP editor retained; versioned UI is idempotent: PASS'
 )

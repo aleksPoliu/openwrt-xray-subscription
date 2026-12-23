@@ -130,12 +130,32 @@ backup_files() {
         /usr/libexec/xray-subscription-podkop /usr/libexec/xray-software-update \
         /www/luci-static/resources/view/xray-xhttp/subscription.js \
         /usr/share/luci/menu.d/luci-app-xray-subscription.json /usr/share/rpcd/acl.d/luci-app-xray-subscription.json \
+        /usr/share/luci/menu.d/luci-app-xray-xhttp.json \
         /etc/config/podkop /etc/config/dhcp; do
         [ -f "$ROOTFS$path" ] || continue
         mkdir -p "$BACKUP$(dirname "$path")"
         cp -p "$ROOTFS$path" "$BACKUP$path"
     done
     echo "Previous files saved in $BACKUP"
+}
+
+install_luci_page() {
+    page_version=$(cat "$PAYLOAD/software-version.txt")
+    case "$page_version" in ''|*[!a-zA-Z0-9._-]*) fail 'Invalid UI version.' ;; esac
+    # LuCI treats dots as class separators and turns them into slashes.
+    page_token=$(printf '%s' "$page_version" | tr '.' '_')
+    page_resource="xray-xhttp/subscription-$page_token"
+    legacy_menu="$ROOTFS/usr/share/luci/menu.d/luci-app-xray-xhttp.json"
+    if [ -f "$legacy_menu" ]; then
+        command -v ucode >/dev/null 2>&1 || fail 'ucode is required to migrate the legacy LuCI menu.'
+        ucode "$PAYLOAD/migrate-menu.uc" "$legacy_menu" > "$WORK/legacy-menu.json" ||
+            fail 'Could not migrate the legacy LuCI menu.'
+        copy_file "$WORK/legacy-menu.json" /usr/share/luci/menu.d/luci-app-xray-xhttp.json 644
+    fi
+    copy_file "$PAYLOAD/subscription.js" /www/luci-static/resources/view/xray-xhttp/subscription.js 644
+    copy_file "$PAYLOAD/subscription.js" "/www/luci-static/resources/view/$page_resource.js" 644
+    sed "s#\"xray-xhttp/subscription\"#\"$page_resource\"#" "$PAYLOAD/menu.json" > "$WORK/menu.json"
+    copy_file "$WORK/menu.json" /usr/share/luci/menu.d/luci-app-xray-subscription.json 644
 }
 
 configure_services() {
@@ -201,8 +221,7 @@ main() {
     if [ ! -f "$XRAY_DIR/software-update-settings.txt" ]; then
         printf 'auto_app=0\nauto_podkop=0\ninterval=1\nhour=4\n' > "$XRAY_DIR/software-update-settings.txt"
     fi
-    copy_file "$PAYLOAD/subscription.js" /www/luci-static/resources/view/xray-xhttp/subscription.js 644
-    copy_file "$PAYLOAD/menu.json" /usr/share/luci/menu.d/luci-app-xray-subscription.json 644
+    install_luci_page
     copy_file "$PAYLOAD/acl.json" /usr/share/rpcd/acl.d/luci-app-xray-subscription.json 644
     configure_services
     ls -1dt "$XRAY_DIR/setup-backups/"* 2>/dev/null | tail -n +4 | while IFS= read -r old; do

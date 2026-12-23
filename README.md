@@ -2,7 +2,7 @@
 
 Менеджер подписок VLESS для связки OpenWrt, Podkop и локального Xray.
 
-Текущий релиз: **1.0.0-r14**.
+Текущий релиз: **1.0.0-r16**.
 
 ## Пакеты
 
@@ -10,8 +10,8 @@
 
 | Система | Файл |
 | --- | --- |
-| OpenWrt 24.10, opkg | `xray-podkop-subscription-universal-1.0.0-r14.ipk` |
-| OpenWrt 25.12, apk | `xray-podkop-subscription-universal-1.0.0-r14.apk` |
+| OpenWrt 24.10, opkg | `xray-podkop-subscription-universal-1.0.0-r16.ipk` |
+| OpenWrt 25.12, apk | `xray-podkop-subscription-universal-1.0.0-r16.apk` |
 
 Один пакет каждого формата подходит для установки с нуля и обновления нашей
 существующей связки. При установке непосредственно из пакета Podkop должен быть
@@ -61,13 +61,13 @@ curl -fSL -H 'Accept: application/vnd.github.raw+json' https://api.github.com/re
 OpenWrt 24.10:
 
 ```sh
-opkg install /tmp/xray-podkop-subscription-universal-1.0.0-r14.ipk
+opkg install /tmp/xray-podkop-subscription-universal-1.0.0-r16.ipk
 ```
 
 OpenWrt 25.12:
 
 ```sh
-apk add --allow-untrusted /tmp/xray-podkop-subscription-universal-1.0.0-r14.apk
+apk add --allow-untrusted /tmp/xray-podkop-subscription-universal-1.0.0-r16.apk
 ```
 
 APK подписан ключом проекта. Если ключ ещё не добавлен через bootstrap,
@@ -83,6 +83,10 @@ APK подписан ключом проекта. Если ключ ещё не 
 Страница: **Services → Xray Subscription**. После обновления войдите в LuCI
 повторно и обновите страницу с очисткой кеша. При необходимости перезапустите
 `rpcd` по SSH, чтобы он загрузил новые права страницы.
+
+Начиная с r16 установщик устраняет дублирующую запись подписки в старом меню
+Xray XHTTP. Ресурс страницы имеет имя с версией без точек, чтобы LuCI загружал
+актуальный файл JavaScript и корректно разрешал путь класса.
 
 ## Поведение При Отказе VPN
 
