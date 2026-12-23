@@ -1,34 +1,34 @@
 {
   "schema": 1,
-  "revision": 14,
+  "revision": 16,
   "channel": "stable",
   "branches": [
     "24.10",
     "25.12"
   ],
   "app": {
-    "version": "1.0.0-r14",
+    "version": "1.0.0-r16",
     "opkg": {
-      "name": "xray-podkop-subscription-universal-1.0.0-r14.ipk",
-      "url": "https://github.com/aleksPoliu/openwrt-xray-subscription/releases/download/v1.0.0-r14/xray-podkop-subscription-universal-1.0.0-r14.ipk",
-      "api": "https://api.github.com/repos/aleksPoliu/openwrt-xray-subscription/releases/assets/921335568",
-      "sha256": "5b24bfa59bd5e87fc9d3a730511f367c5ec1558a71976c1b497545feec5fe610",
-      "size": 29420
+      "name": "xray-podkop-subscription-universal-1.0.0-r16.ipk",
+      "url": "https://github.com/aleksPoliu/openwrt-xray-subscription/releases/download/v1.0.0-r16/xray-podkop-subscription-universal-1.0.0-r16.ipk",
+      "api": "https://api.github.com/repos/aleksPoliu/openwrt-xray-subscription/releases/assets/928957830",
+      "sha256": "ceb90e6f0e32bcf4b487e0f4036502de5aa8df826e0d66f13cea22afd2e8e87e",
+      "size": 29928
     },
     "apk": {
-      "name": "xray-podkop-subscription-universal-1.0.0-r14.apk",
-      "url": "https://github.com/aleksPoliu/openwrt-xray-subscription/releases/download/v1.0.0-r14/xray-podkop-subscription-universal-1.0.0-r14.apk",
-      "api": "https://api.github.com/repos/aleksPoliu/openwrt-xray-subscription/releases/assets/921335567",
-      "sha256": "4db639d5d64af707540fcef6d4065a1df0c3d4b01ab27eec3631d2093f6aafe7",
-      "size": 29634
+      "name": "xray-podkop-subscription-universal-1.0.0-r16.apk",
+      "url": "https://github.com/aleksPoliu/openwrt-xray-subscription/releases/download/v1.0.0-r16/xray-podkop-subscription-universal-1.0.0-r16.apk",
+      "api": "https://api.github.com/repos/aleksPoliu/openwrt-xray-subscription/releases/assets/928957833",
+      "sha256": "1896ff3cb33fcb8d3a1af4fcc48dbbc6b720cd2d5ade1300daf408509d1a80ca",
+      "size": 30109
     }
   },
   "bootstrap": {
     "name": "xray-software-update.sh",
-    "url": "https://github.com/aleksPoliu/openwrt-xray-subscription/releases/download/v1.0.0-r14/xray-software-update.sh",
-    "api": "https://api.github.com/repos/aleksPoliu/openwrt-xray-subscription/releases/assets/921335573",
-    "sha256": "a910b68af7ea109f69772eb62c671d63b44eed1cc8634c795aef69fa691c2dcf",
-    "size": 16011
+    "url": "https://github.com/aleksPoliu/openwrt-xray-subscription/releases/download/v1.0.0-r16/xray-software-update.sh",
+    "api": "https://api.github.com/repos/aleksPoliu/openwrt-xray-subscription/releases/assets/928957828",
+    "sha256": "3b6189edd7eed1e03361d225816a443c164f719ae668ce48fb0f9a2d1b48f745",
+    "size": 16068
   },
   "podkop": {
     "version": "0.7.24",
